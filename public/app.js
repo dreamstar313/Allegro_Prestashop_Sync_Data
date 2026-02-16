@@ -3527,6 +3527,7 @@ function updateImportButtons() {
     const selectedCheckboxes = document.querySelectorAll('.offer-checkbox:checked');
     const importSelectedBtn = document.getElementById('importSelectedBtn');
     const authenticated = checkAuthentication();
+    const MAX_IMPORTED_PRODUCTS = 30;
     
     // Update selected class on all offer cards based on checkbox state
     document.querySelectorAll('.offer-card').forEach(card => {
@@ -3541,7 +3542,9 @@ function updateImportButtons() {
     });
     
     if (importSelectedBtn) {
-        importSelectedBtn.disabled = !authenticated || selectedCheckboxes.length === 0;
+        // Disable button if: not authenticated, no selection, or already at max imported products
+        const isAtMaxLimit = importedOffers.length >= MAX_IMPORTED_PRODUCTS;
+        importSelectedBtn.disabled = !authenticated || selectedCheckboxes.length === 0 || isAtMaxLimit;
     }
 
     // Keep Select All / Deselect All button label in sync with current state
@@ -3606,9 +3609,14 @@ function importSelected() {
 
 // Import offers
 function importOffers(offers) {
+    const MAX_IMPORTED_PRODUCTS = 30;
+    
     offers.forEach(offer => {
-        if (!importedOffers.find(imp => imp.id === offer.id)) {
-            importedOffers.push(offer);
+        // Only add if not already imported and under the limit
+        if (importedOffers.length < MAX_IMPORTED_PRODUCTS) {
+            if (!importedOffers.find(imp => imp.id === offer.id)) {
+                importedOffers.push(offer);
+            }
         }
     });
     
@@ -3763,6 +3771,9 @@ function displayImportedOffers() {
     
     // Initialize automatic image rotation for imported products with multiple images
     initializeImportedImageRotation();
+    
+    // Update import button state after displaying imported offers
+    updateImportButtons();
 }
 
 // Initialize automatic image rotation for imported products
