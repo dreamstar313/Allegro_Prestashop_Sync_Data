@@ -2535,11 +2535,13 @@ async function displayOffersPage() {
 // Only fetches details for offers that belong to the authenticated user
 async function fetchProductDetails(offerId) {
     try {
-        // Verify this offer is in the user's offers list before fetching
+        // Verify this offer is in the user's offers list or imported offers before fetching
         // This prevents trying to fetch details for offers that don't belong to the user
+        // Check importedOffers first (for export scenarios), then allLoadedOffers (for display scenarios)
+        const isImportedOffer = importedOffers.some(offer => offer.id === offerId || offer.id?.toString() === offerId?.toString());
         const isUserOffer = allLoadedOffers.some(offer => offer.id === offerId || offer.id?.toString() === offerId?.toString());
-        if (!isUserOffer) {
-            console.log(`Skipping offer ${offerId} - not found in user's offers list`);
+        if (!isImportedOffer && !isUserOffer) {
+            console.log(`Skipping offer ${offerId} - not found in user's offers list or imported offers`);
             return;
         }
         
@@ -2559,8 +2561,8 @@ async function fetchProductDetails(offerId) {
             console.log(`Skipping offer ${offerId} - access denied (not your offer)`);
             return;
         } else {
-            // For other errors, try the offers endpoint as fallback (only if it's a user offer)
-            if (isUserOffer) {
+            // For other errors, try the offers endpoint as fallback (only if it's a user offer or imported offer)
+            if (isImportedOffer || isUserOffer) {
                 // Use authenticated fetch because /api/offers is protected by JWT authMiddleware
                 const offerResponse = await authFetch(`${API_BASE}/api/offers/${offerId}`);
                 if (offerResponse.ok) {
@@ -2574,7 +2576,7 @@ async function fetchProductDetails(offerId) {
         
         if (product) {
             const card = document.querySelector(`[data-product-id="${offerId}"]`);
-            if (!card) return;
+            // Card may not exist during export (when not on the offers page), but we still need to update importedOffers
             
             // Extract description from offer/product details
             // New format: description.sections[].items[] where items can be TEXT (with content) or IMAGE (with url)
@@ -2639,8 +2641,8 @@ async function fetchProductDetails(offerId) {
             }
             
             // Update description in card if we found one and card doesn't already have it
-            // Only process if we have a non-empty description
-            if (productDescription) {
+            // Only process if we have a non-empty description and card exists
+            if (productDescription && card) {
                 // Helper function to strip HTML tags and get plain text preview
                 function stripHtml(html) {
                     if (!html) return '';
@@ -2751,8 +2753,8 @@ async function fetchProductDetails(offerId) {
             // Use all images (no limit for product-offers endpoint)
             const totalImageCount = imageUrls.length;
             
-            // Update the card if we found an image
-            if (imageUrl) {
+            // Update the card if we found an image and card exists
+            if (imageUrl && card) {
                 const imageWrapper = card.querySelector('.offer-image-wrapper');
                 if (imageWrapper) {
                     // Store ALL image URLs in card data attribute for rotation
@@ -4642,11 +4644,9 @@ async function exportToPrestashop() {
         if (!hasFullDescription || !hasImages) {
             try {
                 await fetchProductDetails(offer.id);
-                // Update offer reference after fetchProductDetails updates importedOffers
-                const updatedOffer = importedOffers.find(imp => imp.id === offer.id || imp.id?.toString() === offer.id?.toString());
-                if (updatedOffer) {
-                    importedOffers[i] = updatedOffer;
-                }
+                // fetchProductDetails already updates importedOffers array directly, so we just need to
+                // refresh the offer reference for the current iteration
+                offer = importedOffers[i];
             } catch (error) {
                 console.warn(`Failed to fetch full details for offer ${offer.id}, proceeding with available data:`, error);
             }
