@@ -3529,7 +3529,7 @@ function updateImportButtons() {
     const selectedCheckboxes = document.querySelectorAll('.offer-checkbox:checked');
     const importSelectedBtn = document.getElementById('importSelectedBtn');
     const authenticated = checkAuthentication();
-    const MAX_IMPORTED_PRODUCTS = 30;
+    const MAX_IMPORTED_PRODUCTS = 120;
     
     // Update selected class on all offer cards based on checkbox state
     document.querySelectorAll('.offer-card').forEach(card => {
@@ -3597,7 +3597,10 @@ function importSelected() {
         cb.dataset.productId || cb.dataset.offerId
     );
     
-    const offersToImport = currentOffers.filter(offer => selectedIds.includes(offer.id));
+    // Use allLoadedOffers instead of currentOffers to ensure we get complete offer objects
+    // that won't be affected by page navigation. This fixes the issue where items from
+    // page 1 fail after importing items from page 2.
+    const offersToImport = allLoadedOffers.filter(offer => selectedIds.includes(offer.id));
     importOffers(offersToImport);
     
     // Unselect all checkboxes after import
@@ -3611,13 +3614,16 @@ function importSelected() {
 
 // Import offers
 function importOffers(offers) {
-    const MAX_IMPORTED_PRODUCTS = 30;
+    const MAX_IMPORTED_PRODUCTS = 120;
     
     offers.forEach(offer => {
         // Only add if not already imported and under the limit
         if (importedOffers.length < MAX_IMPORTED_PRODUCTS) {
             if (!importedOffers.find(imp => imp.id === offer.id)) {
-                importedOffers.push(offer);
+                // Create a deep copy of the offer to avoid reference issues when currentOffers changes
+                // This ensures imported offers remain independent of page navigation
+                const offerCopy = JSON.parse(JSON.stringify(offer));
+                importedOffers.push(offerCopy);
             }
         }
     });
