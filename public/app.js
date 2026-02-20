@@ -3529,7 +3529,7 @@ function updateImportButtons() {
     const selectedCheckboxes = document.querySelectorAll('.offer-checkbox:checked');
     const importSelectedBtn = document.getElementById('importSelectedBtn');
     const authenticated = checkAuthentication();
-    const MAX_IMPORTED_PRODUCTS = 120;
+    const MAX_IMPORTED_PRODUCTS = 200;
     
     // Update selected class on all offer cards based on checkbox state
     document.querySelectorAll('.offer-card').forEach(card => {
@@ -3614,7 +3614,7 @@ function importSelected() {
 
 // Import offers
 function importOffers(offers) {
-    const MAX_IMPORTED_PRODUCTS = 120;
+    const MAX_IMPORTED_PRODUCTS = 200;
     
     offers.forEach(offer => {
         // Only add if not already imported and under the limit
@@ -6081,6 +6081,9 @@ async function longPollSyncStatistics() {
                 lastKnownSyncEndTime = data.statistics[0].syncEndTime;
             }
             
+            // Update button states based on sync running status
+            await updateSyncControlButtons();
+            
             // Hide loading if sync completed or if timeout occurred and sync is not running
             if (!data.running || (data.timeout && !data.running)) {
                 syncStatisticsLoading.style.display = 'none';
@@ -6738,8 +6741,12 @@ async function updateSyncControlButtons() {
         
         const prerequisitesMet = await checkSyncPrerequisites();
         
+        // Check if sync is currently running (not just timer active)
+        const isSyncRunning = data.running || false;
+        
         if (startBtn) {
-            startBtn.disabled = !prerequisitesMet || data.timerActive;
+            // Disable if prerequisites not met, timer is active, or sync is running
+            startBtn.disabled = !prerequisitesMet || data.timerActive || isSyncRunning;
             if (data.timerActive) {
                 startBtn.style.display = 'none';
             } else {
@@ -6752,7 +6759,8 @@ async function updateSyncControlButtons() {
         }
         
         if (triggerBtn) {
-            triggerBtn.disabled = !prerequisitesMet;
+            // Disable if prerequisites not met or sync is currently running
+            triggerBtn.disabled = !prerequisitesMet || isSyncRunning;
         }
         
         if (statusEl) {
@@ -6795,6 +6803,9 @@ async function updateSyncStatusFromServer() {
         
         // Store timer active state for use in updateSyncTimers
         isTimerActive = data.timerActive || false;
+        
+        // Update button states based on sync running status
+        await updateSyncControlButtons();
         
         if (data.lastSyncTime || data.nextSyncTime) {
             updateSyncStatus(data.lastSyncTime, data.nextSyncTime);
@@ -6988,8 +6999,9 @@ async function triggerSyncNow() {
         console.error('Error triggering sync:', error);
         showToast('Failed to trigger sync: ' + error.message, 'error');
     } finally {
+        // Update button state based on current sync status (don't just re-enable)
+        await updateSyncControlButtons();
         if (triggerBtn) {
-            triggerBtn.disabled = false;
             triggerBtn.querySelector('span').textContent = 'Sync Now';
         }
     }

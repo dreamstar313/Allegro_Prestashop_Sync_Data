@@ -27,7 +27,7 @@
     "pm2": "^6.0.14"
   },
   "devDependencies": {
-    "nodemon": "^3.0.1",
+    "nodemon": "^1.0.2",
     "selfsigned": "^5.4.0"
   }
 }

@@ -3646,7 +3646,7 @@ function buildProductPriceUpdateXml(productId, price) {
  * @param {*} data - Request body data (string for XML, object for JSON)
  * @param {number} appUserId - Optional application user ID to load per-user credentials
  */
-async function prestashopApiRequest(endpoint, method = 'GET', data = null, appUserId = null) {
+async function prestashopApiRequest(endpoint, method = 'GET', data = null, appUserId = null, returnHeaders = false) {
   try {
     // Load user-specific credentials if appUserId is provided
     if (appUserId) {
@@ -3709,6 +3709,15 @@ async function prestashopApiRequest(endpoint, method = 'GET', data = null, appUs
     }
 
     const response = await axios(config);
+    
+    // If returnHeaders is true, return both data and headers
+    if (returnHeaders) {
+      return {
+        data: response.data,
+        headers: response.headers,
+        totalCount: parseInt(response.headers['x-pagination-total']) || 0
+      };
+    }
     
     // Check for error status codes
     if (response.status >= 400) {
@@ -3806,6 +3815,15 @@ async function prestashopApiRequest(endpoint, method = 'GET', data = null, appUs
       error.response = response;
       error.config = config; // Attach config so we can see the URL in error messages
       throw error;
+    }
+    
+    // If returnHeaders is true, return both data and headers
+    if (returnHeaders) {
+      return {
+        data: response.data,
+        headers: response.headers,
+        totalCount: parseInt(response.headers['x-pagination-total']) || 0
+      };
     }
     
     return response.data;
@@ -7108,7 +7126,8 @@ async function exportProductsToCsv(appUserId = null) {
     let hasMore = true;
 
     while (hasMore) {
-      const data = await prestashopApiRequest(`products?limit=${limit}${offset > 0 ? `&offset=${offset}` : ''}`, 'GET', null, appUserId);
+      // PrestaShop format: limit=offset,count (comma-separated, not separate parameters)
+      const data = await prestashopApiRequest(`products?limit=${offset},${limit}`, 'GET', null, appUserId);
       
       let products = [];
       if (data.products) {
@@ -7498,6 +7517,881 @@ app.get('/api/export/products.csv', authMiddleware, async (req, res) => {
 });
 
 /**
+ * Process a batch of products for stock and price sync
+ * @param {Array} productBatch - Array of PrestaShop products to process
+ * @param {number} appUserId - Application user ID
+ * @param {number} xRate - Exchange rate for price calculation
+ * @param {number} batchSize - Internal batch size for API calls
+ * @param {number} batchDelay - Delay between internal batches
+ * @param {number} consecutive403Errors - Current count of consecutive 403 errors
+ * @param {number} MAX_CONSECUTIVE_403 - Maximum allowed consecutive 403 errors
+ * @returns {Object} Statistics object with sync counts and product changes
+ */
+async function processProductBatch(productBatch, appUserId, xRate, batchSize, batchDelay, consecutive403Errors, MAX_CONSECUTIVE_403) {
+  let stockSyncedCount = 0;
+  let errorCount = 0;
+  let skippedCount = 0;
+  let unchangedCount = 0;
+  let priceSyncedCount = 0;
+  let priceUnchangedCount = 0;
+  let priceErrorCount = 0;
+  const productChanges = [];
+  
+  const totalSubBatches = Math.ceil(productBatch.length / batchSize);
+  console.log(`[SUB-BATCH] User ${appUserId}: Processing ${productBatch.length} products in ${totalSubBatches} sub-batches of ${batchSize} products each`);
+  
+  // Process in smaller batches to avoid overwhelming the API
+  for (let i = 0; i < productBatch.length; i += batchSize) {
+    // Stop if we've hit too many consecutive 403 errors
+    if (consecutive403Errors >= MAX_CONSECUTIVE_403) {
+      console.error(`[SUB-BATCH STOPPED] User ${appUserId}: Stopping sub-batch processing due to ${consecutive403Errors} consecutive 403 errors`);
+      break;
+    }
+    
+    const batch = productBatch.slice(i, i + batchSize);
+    const subBatchIndex = Math.floor(i / batchSize) + 1;
+    console.log(`[SUB-BATCH START] User ${appUserId}: Processing sub-batch ${subBatchIndex}/${totalSubBatches}: Products ${i + 1}-${Math.min(i + batchSize, productBatch.length)} of ${productBatch.length}`);
+    
+    // Process products with Promise.allSettled() so one slow product doesn't block others
+    // Each product has its own timeout wrapper to prevent infinite hangs
+    const PRODUCT_PROCESSING_TIMEOUT = parseInt(process.env.PRODUCT_PROCESSING_TIMEOUT_MS) || 45000; // 45 seconds per product (default)
+    
+    await Promise.allSettled(batch.map(async (prestashopProduct) => {
+      // Wrap entire product processing in a timeout to prevent hanging
+      const processProduct = async () => {
+        // Initialize variables for error handling
+        let productName = null;
+        let categoryName = null;
+        let offerId = null;
+        let prestashopPrice = null;
+        let allegroPrice = null;
+        
+        try {
+          const prestashopProductId = prestashopProduct.id?.toString();
+          if (!prestashopProductId) {
+            skippedCount++;
+            return;
+          }
+          
+          // Fetch full product details - list endpoint only returns basic fields (doesn't include reference)
+          // We need to fetch individual product to get all fields (reference, name, price, description, etc.)
+          // Always fetch full product data to ensure we have all fields for price sync operations
+          let fullProduct = prestashopProduct;
+          try {
+            // Fetch full product data without display parameter to get all fields
+            // This ensures we have complete product info for price sync operations
+            const productData = await prestashopApiRequest(`products/${prestashopProductId}`, 'GET', null, appUserId);
+            
+            // PrestaShop returns: { product: {...} } or { products: [{ product: {...} }] }
+            if (productData.product) {
+              fullProduct = productData.product;
+            } else if (productData.products && Array.isArray(productData.products) && productData.products.length > 0) {
+              fullProduct = productData.products[0].product || productData.products[0];
+            } else if (productData.id) {
+              fullProduct = productData;
+            }
+            
+            // Extract price from PrestaShop product
+            if (fullProduct.price !== undefined && fullProduct.price !== null) {
+              const priceValue = fullProduct.price;
+              if (typeof priceValue === 'string' || typeof priceValue === 'number') {
+                prestashopPrice = parseFloat(priceValue) || null;
+              }
+            }
+          } catch (fetchError) {
+            console.warn(`Failed to fetch full details for product ${prestashopProductId}, using basic data:`, fetchError.message);
+            // Continue with basic product data if full fetch fails
+          }
+          
+          // Get product name from PrestaShop using the same logic as CSV export
+          productName = extractProductNameFromPrestashop(fullProduct);
+          
+          // Debug logging if product name extraction fails (only log first few to avoid spam)
+          if (!productName && fullProduct && skippedCount < 3) {
+            console.log(`Product name extraction failed for product ${prestashopProductId}. Product data structure:`, JSON.stringify({
+              hasName: !!fullProduct.name,
+              nameType: typeof fullProduct.name,
+              nameIsArray: Array.isArray(fullProduct.name),
+              nameValue: fullProduct.name ? (typeof fullProduct.name === 'string' ? fullProduct.name.substring(0, 100) : JSON.stringify(fullProduct.name).substring(0, 200)) : null
+            }, null, 2));
+          }
+          
+          // Get category name from PrestaShop
+          categoryName = await extractCategoryNameFromPrestashop(fullProduct);
+          
+          // Get reference field (Allegro offer ID) from PrestaShop product
+          // Handle different PrestaShop API response structures
+          let reference = fullProduct.reference || fullProduct.product?.reference;
+          
+          if (!reference || (typeof reference === 'string' && reference.trim() === '')) {
+            // Product has no reference (Allegro offer ID) - skip it
+            skippedCount++;
+            await addSyncLog({
+              status: 'skipped',
+              message: `Skipped: No Allegro offer ID (reference) found in PrestaShop product`,
+              productName: productName || `Product ID ${prestashopProductId}`,
+              categoryName: categoryName,
+              offerId: null,
+              prestashopProductId: prestashopProductId,
+              stockChange: null,
+              allegroPrice: null,
+              prestashopPrice: prestashopPrice
+            }, appUserId);
+            return;
+          }
+          
+          // Convert reference to string and validate it's a valid Allegro offer ID (numeric)
+          const offerId = reference.toString().trim();
+          
+          // Validate offer ID format (Allegro offer IDs are numeric)
+          if (!/^\d+$/.test(offerId)) {
+            skippedCount++;
+            await addSyncLog({
+              status: 'skipped',
+              message: `Skipped: Invalid Allegro offer ID format in reference field: "${offerId}"`,
+              productName: productName || `Product ID ${prestashopProductId}`,
+              offerId: offerId,
+              prestashopProductId: prestashopProductId,
+              stockChange: null,
+              allegroPrice: null,
+              prestashopPrice: prestashopPrice
+            }, appUserId);
+            return;
+          }
+          
+          // Don't set fallback here - let the frontend handle it
+          // This way we can distinguish between actual product names and fallbacks
+
+          // Get current stock and price from Allegro for this offer ID
+          // Use the new /sale/product-offers/{offerId} endpoint (old /sale/offers/{offerId} was deprecated in 2024)
+          // Try to get stock and price from the parts endpoint first (more efficient), fallback to full offer data
+          let allegroStock = 0;
+          let publicationStatus = null;
+          try {
+            // First try the parts endpoint for stock and price information (more efficient)
+            // This endpoint allows fetching only specific parts like stock and price without the full offer data
+            // Format: ?include=stock&include=price (multiple include parameters)
+            let stockData = null;
+            let priceData = null;
+            try {
+              // Pass include as array - axios will convert to multiple query params: ?include=stock&include=price
+              const partsData = await allegroApiRequest(`/sale/product-offers/${offerId}/parts`, { include: ['stock', 'price', 'publication'] }, true, {}, appUserId);
+              // Check if stock information is in the parts response
+              if (partsData.stock) {
+                stockData = partsData.stock;
+              }
+              // Check if price information is in the parts response
+              if (partsData.price || partsData.sellingMode?.price) {
+                priceData = partsData.price || partsData.sellingMode?.price;
+              }
+              // Check if publication status is in the parts response
+              if (partsData.publication?.status) {
+                publicationStatus = partsData.publication.status;
+              }
+            } catch (partsError) {
+              // If parts endpoint fails (might not be available or might need different params), fall back to full offer data
+              // This is expected for some API versions, so we don't log it as an error
+            }
+            
+            // If we didn't get stock, price, or publication status from parts, fetch full offer data
+            if (!stockData || !priceData || !publicationStatus) {
+              const offerData = await allegroApiRequest(`/sale/product-offers/${offerId}`, {}, true, {}, appUserId);
+              // Stock is in stock.available according to Allegro API documentation
+              if (!stockData && offerData.stock) {
+                stockData = offerData.stock;
+              }
+              // Price is in sellingMode.price.amount according to Allegro API documentation
+              if (!priceData && (offerData.sellingMode?.price || offerData.price)) {
+                priceData = offerData.sellingMode?.price || offerData.price;
+              }
+              // Publication status is in publication.status according to Allegro API documentation
+              if (!publicationStatus && offerData.publication?.status) {
+                publicationStatus = offerData.publication.status;
+              }
+            }
+            
+            // Extract stock value from stock object
+            if (stockData && stockData.available !== undefined) {
+              allegroStock = parseInt(stockData.available) || 0;
+            }
+            
+            // If product status is "ENDED", set stock to 0
+            if (publicationStatus === 'ENDED') {
+              allegroStock = 0;
+            }
+            
+            // Extract price value from price object
+            if (priceData) {
+              if (typeof priceData === 'object') {
+                allegroPrice = priceData.amount || priceData.value || null;
+              } else if (typeof priceData === 'number' || typeof priceData === 'string') {
+                allegroPrice = priceData;
+              }
+              // Convert to number if it's a string
+              if (allegroPrice !== null && typeof allegroPrice === 'string') {
+                allegroPrice = parseFloat(allegroPrice) || null;
+              }
+            }
+            
+            // Reset 403 counter on success
+            consecutive403Errors = 0;
+            
+            // Log that we're checking this product - now with the fetched price included
+            let checkingMessage = `Checking stock and price for Allegro offer ID: ${offerId}`;
+            if (allegroPrice === null) {
+              checkingMessage += ' (Price data not found in Allegro API response)';
+            }
+            if (prestashopPrice === null) {
+              checkingMessage += ' (Price data not found in PrestaShop)';
+            }
+            // Only log every 20th product check to reduce console spam
+            if ((stockSyncedCount + unchangedCount + skippedCount + errorCount) % 20 === 0) {
+              console.log(`[PRODUCT CHECK] User ${appUserId}: Processing product ${prestashopProductId} (Offer ${offerId}) - Stock: ${allegroStock}, Price: ${allegroPrice !== null ? allegroPrice.toFixed(2) : 'N/A'}`);
+            }
+            await addSyncLog({
+              status: 'checking',
+              message: checkingMessage,
+              productName: productName,
+              categoryName: categoryName,
+              offerId: offerId,
+              prestashopProductId: prestashopProductId,
+              stockChange: null,
+              allegroPrice: allegroPrice, // Include the fetched price
+              prestashopPrice: prestashopPrice
+            }, appUserId);
+          } catch (error) {
+            console.error(`Error fetching Allegro offer ${offerId} (from PrestaShop product ${prestashopProductId} reference):`, error.message);
+            
+            // Check if this is a 403 error, 404 (offer not found), or deprecated endpoint error
+            const is403Error = error.response?.status === 403 || error.status === 403;
+            const is404Error = error.response?.status === 404 || error.status === 404;
+            const isDeprecatedError = error.response?.data?.userMessage?.includes('no longer supported') || 
+                                     error.response?.data?.errors?.some(e => e.userMessage?.includes('no longer supported'));
+            
+            if (is403Error || isDeprecatedError) {
+              consecutive403Errors++;
+              console.error(`[403 ERROR] User ${appUserId}: Product ${prestashopProductId} (Offer ${offerId}): Authentication error (${consecutive403Errors}/${MAX_CONSECUTIVE_403} consecutive)`);
+            } else {
+              consecutive403Errors = 0; // Reset counter for non-403 errors
+            }
+            
+            // Provide more specific error message
+            let errorMessage = error.message;
+            if (is404Error) {
+              errorMessage = `Allegro offer ID ${offerId} not found. The offer may have been deleted or the reference field in PrestaShop is incorrect.`;
+            } else if (isDeprecatedError) {
+              errorMessage = 'This endpoint is no longer supported by Allegro. Please update the application.';
+            } else if (is403Error) {
+              errorMessage = 'Access forbidden. OAuth token expired or missing permissions. Please reconnect your Allegro account in the Settings tab.';
+            } else if (error.message.includes('OAuth')) {
+              errorMessage = 'OAuth authentication required. Please connect your Allegro account in the Settings tab.';
+            }
+            
+            await addSyncLog({
+              status: 'error',
+              message: `Failed to fetch stock from Allegro (offer ID: ${offerId}): ${errorMessage}`,
+              productName: productName,
+              categoryName: categoryName,
+              offerId: offerId,
+              prestashopProductId: prestashopProductId,
+              stockChange: null,
+              allegroPrice: null,
+              prestashopPrice: prestashopPrice
+            }, appUserId);
+            errorCount++;
+            return;
+          }
+
+          // Get current stock from PrestaShop
+          // Filter endpoint only returns ID, so we need to fetch full record by ID
+          let prestashopStock = 0;
+          try {
+            // Add timeout wrapper to prevent hanging indefinitely
+            const stockFetchPromise = prestashopApiRequest(`stock_availables?filter[id_product]=[${prestashopProductId}]&filter[id_product_attribute]=[0]`, 'GET', null, appUserId);
+            const timeoutPromise = new Promise((_, reject) => 
+              setTimeout(() => reject(new Error('PrestaShop API request timeout after 20 seconds')), 20000)
+            );
+            const stockData = await Promise.race([stockFetchPromise, timeoutPromise]);
+            
+            // Extract stock_available ID from the filter response
+            let stockAvailableId = null;
+            if (stockData.stock_availables) {
+              const stocks = Array.isArray(stockData.stock_availables) 
+                ? stockData.stock_availables 
+                : [stockData.stock_availables];
+              
+              if (stocks.length > 0) {
+                stockAvailableId = stocks[0].stock_available?.id || stocks[0].id;
+              }
+            } else if (stockData.stock_available) {
+              stockAvailableId = stockData.stock_available.id;
+            }
+            
+            // Fetch full stock_available record to get quantity
+            if (stockAvailableId) {
+              try {
+                const fullStockData = await prestashopApiRequest(`stock_availables/${stockAvailableId}`, 'GET', null, appUserId);
+                
+                if (fullStockData.stock_available) {
+                  const quantity = fullStockData.stock_available.quantity;
+                  if (quantity !== undefined && quantity !== null) {
+                    prestashopStock = parseInt(quantity);
+                    // Validate parsed value
+                    if (isNaN(prestashopStock)) {
+                      console.warn(`Invalid stock quantity format for product ${prestashopProductId}: "${quantity}". Defaulting to 0.`);
+                      prestashopStock = 0;
+                    }
+                  } else {
+                    console.warn(`No quantity field found in full stock data for product ${prestashopProductId}`);
+                    prestashopStock = 0;
+                  }
+                } else if (fullStockData.quantity !== undefined && fullStockData.quantity !== null) {
+                  prestashopStock = parseInt(fullStockData.quantity) || 0;
+                } else {
+                  console.warn(`No quantity field found in full stock data for product ${prestashopProductId}. Response:`, JSON.stringify(fullStockData).substring(0, 200));
+                  prestashopStock = 0;
+                }
+              } catch (fetchError) {
+                console.warn(`Failed to fetch full stock_available details for product ${prestashopProductId}:`, fetchError.message);
+                // Try to get quantity from the initial response if available (fallback)
+                if (stockData.stock_availables) {
+                  const stocks = Array.isArray(stockData.stock_availables) 
+                    ? stockData.stock_availables 
+                    : [stockData.stock_availables];
+                  if (stocks.length > 0) {
+                    const stock = stocks[0].stock_available || stocks[0];
+                    const quantity = stock.quantity;
+                    if (quantity !== undefined && quantity !== null) {
+                      prestashopStock = parseInt(quantity) || 0;
+                    }
+                  }
+                }
+              }
+            } else {
+              console.warn(`No stock_available ID found for product ${prestashopProductId}. Response:`, JSON.stringify(stockData).substring(0, 300));
+              prestashopStock = 0;
+            }
+          } catch (error) {
+            console.error(`Error fetching PrestaShop stock for product ${prestashopProductId}:`, error.message);
+            if (error.response?.data) {
+              console.error(`PrestaShop API error details:`, JSON.stringify(error.response.data).substring(0, 300));
+            }
+            
+            // Determine if this is a timeout error
+            const isTimeout = error.code === 'ETIMEDOUT' || 
+                             error.message.includes('timeout') || 
+                             error.message.includes('TIMEOUT') ||
+                             (error.response?.status === 408);
+            
+            const errorMessage = isTimeout 
+              ? `PrestaShop API request timed out. The server may be slow or unresponsive. Please check your PrestaShop server status.`
+              : `Failed to fetch stock from PrestaShop: ${error.message}`;
+            
+            await addSyncLog({
+              status: 'error',
+              message: errorMessage,
+              productName: productName,
+              categoryName: categoryName,
+              offerId: offerId,
+              prestashopProductId: prestashopProductId,
+              stockChange: null,
+              allegroPrice: allegroPrice,
+              prestashopPrice: prestashopPrice
+            }, appUserId);
+            errorCount++;
+            return;
+          }
+
+          // Only update if stock has changed
+          // Use strict comparison with type coercion to handle string vs number differences
+          const allegroStockNum = parseInt(allegroStock) || 0;
+          const prestashopStockNum = parseInt(prestashopStock) || 0;
+          
+          // Only sync if stocks differ (Allegro is the source of truth)
+          if (allegroStockNum !== prestashopStockNum) {
+            console.log(`[STOCK SYNC] User ${appUserId}: Product ${prestashopProductId} (Offer ${offerId}): Stock differs - Allegro=${allegroStockNum}, PrestaShop=${prestashopStockNum}. Syncing...`);
+            try {
+              // Get stock available ID (filter by id_product_attribute=0 to get base product stock)
+              const stockData = await prestashopApiRequest(`stock_availables?filter[id_product]=[${prestashopProductId}]&filter[id_product_attribute]=[0]`, 'GET', null, appUserId);
+              let stockAvailableId = null;
+              
+              if (stockData.stock_availables) {
+                if (Array.isArray(stockData.stock_availables) && stockData.stock_availables.length > 0) {
+                  stockAvailableId = stockData.stock_availables[0].stock_available?.id || stockData.stock_availables[0].id;
+                } else if (stockData.stock_availables.stock_available) {
+                  stockAvailableId = stockData.stock_availables.stock_available.id;
+                }
+              } else if (stockData.stock_available) {
+                stockAvailableId = stockData.stock_available.id;
+              }
+
+              if (stockAvailableId) {
+                // Update existing stock
+                const stockXml = buildStockAvailableXml({
+                  id: stockAvailableId,
+                  quantity: allegroStockNum,
+                  id_product: prestashopProductId
+                });
+                await prestashopApiRequest(`stock_availables/${stockAvailableId}`, 'PUT', stockXml, appUserId);
+              } else {
+                // Stock entry doesn't exist - PrestaShop API doesn't allow POST for stock_availables
+                // Try to trigger stock entry creation by updating the product
+                // This sometimes causes PrestaShop to automatically create the stock entry
+                try {
+                  console.log(`Attempting to trigger stock entry creation for product ${prestashopProductId} by updating product...`);
+                  const productData = await prestashopApiRequest(`products/${prestashopProductId}`, 'GET', null, appUserId);
+                  
+                  if (productData.product) {
+                    const product = productData.product;
+                    // Update product with minimal change to trigger stock entry creation
+                    // Enable stock management if not already enabled
+                    const updateXml = `<?xml version="1.0" encoding="UTF-8"?>
+<prestashop xmlns:xlink="http://www.w3.org/1999/xlink">
+  <product>
+    <id><![CDATA[${prestashopProductId}]]></id>
+    <advanced_stock_management><![CDATA[0]]></advanced_stock_management>
+  </product>
+</prestashop>`;
+                    await prestashopApiRequest(`products/${prestashopProductId}`, 'PUT', updateXml, appUserId);
+                    
+                    // Wait a moment for PrestaShop to process
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    
+                    // Check again if stock entry was created (filter by id_product_attribute=0 to get base product stock)
+                    const stockDataRetry = await prestashopApiRequest(`stock_availables?filter[id_product]=[${prestashopProductId}]&filter[id_product_attribute]=[0]`, 'GET', null, appUserId);
+                    let stockAvailableIdRetry = null;
+                    
+                    if (stockDataRetry.stock_availables) {
+                      if (Array.isArray(stockDataRetry.stock_availables) && stockDataRetry.stock_availables.length > 0) {
+                        stockAvailableIdRetry = stockDataRetry.stock_availables[0].stock_available?.id || stockDataRetry.stock_availables[0].id;
+                      } else if (stockDataRetry.stock_availables.stock_available) {
+                        stockAvailableIdRetry = stockDataRetry.stock_availables.stock_available.id;
+                      }
+                    } else if (stockDataRetry.stock_available) {
+                      stockAvailableIdRetry = stockDataRetry.stock_available.id;
+                    }
+                    
+                    if (stockAvailableIdRetry) {
+                      // Stock entry was created! Now update it
+                      const stockXml = buildStockAvailableXml({
+                        id: stockAvailableIdRetry,
+                        quantity: allegroStockNum,
+                        id_product: prestashopProductId
+                      });
+                      await prestashopApiRequest(`stock_availables/${stockAvailableIdRetry}`, 'PUT', stockXml, appUserId);
+                      
+                      stockSyncedCount++;
+                      
+                      // Record product change
+                      productChanges.push({
+                        productName: productName || 'Unknown Product',
+                        prestashopProductId: prestashopProductId,
+                        allegroOfferId: offerId,
+                        priceBefore: prestashopPrice,
+                        priceAfter: prestashopPrice, // Price unchanged in this case
+                        stockBefore: prestashopStockNum,
+                        stockAfter: allegroStockNum
+                      });
+                      
+                      await addSyncLog({
+                        status: 'success',
+                        message: `Stock synced from Allegro to PrestaShop: ${prestashopStockNum} → ${allegroStockNum} (stock entry created automatically)`,
+                        productName: productName,
+                        categoryName: categoryName,
+                        offerId: offerId,
+                        prestashopProductId: prestashopProductId,
+                        stockChange: {
+                          from: prestashopStockNum,
+                          to: allegroStockNum
+                        },
+                        allegroPrice: allegroPrice,
+                        prestashopPrice: prestashopPrice
+                      }, appUserId);
+                      return;
+                    }
+                  }
+                } catch (triggerError) {
+                  console.warn(`Failed to trigger stock entry creation for product ${prestashopProductId}:`, triggerError.message);
+                }
+                
+                // If we get here, stock entry still doesn't exist
+                console.warn(`Stock entry not found for product ${prestashopProductId}. Stock entries should be created automatically when products are created.`);
+                await addSyncLog({
+                  status: 'warning',
+                  message: `Stock entry not found for product. Please enable stock management for this product in PrestaShop back office, or recreate the product.`,
+                  productName: productName,
+                  categoryName: categoryName,
+                  offerId: offerId,
+                  prestashopProductId: prestashopProductId,
+                  stockChange: null,
+                  allegroPrice: allegroPrice,
+                  prestashopPrice: prestashopPrice
+                }, appUserId);
+                skippedCount++;
+                return;
+              }
+
+              stockSyncedCount++;
+              console.log(`[STOCK SYNC SUCCESS] User ${appUserId}: Product ${prestashopProductId} (Offer ${offerId}): Stock updated ${prestashopStockNum} → ${allegroStockNum}`);
+              
+              // Record product change
+              productChanges.push({
+                productName: productName || 'Unknown Product',
+                prestashopProductId: prestashopProductId,
+                allegroOfferId: offerId,
+                priceBefore: prestashopPrice,
+                priceAfter: prestashopPrice, // Price unchanged in this case
+                stockBefore: prestashopStockNum,
+                stockAfter: allegroStockNum
+              });
+              
+              await addSyncLog({
+                status: 'success',
+                message: `Stock synced from Allegro to PrestaShop: ${prestashopStockNum} → ${allegroStockNum}`,
+                productName: productName,
+                categoryName: categoryName,
+                offerId: offerId,
+                prestashopProductId: prestashopProductId,
+                stockChange: {
+                  from: prestashopStockNum,
+                  to: allegroStockNum
+                },
+                allegroPrice: allegroPrice,
+                prestashopPrice: prestashopPrice
+              }, appUserId);
+            } catch (error) {
+              console.error(`Error updating PrestaShop stock for product ${prestashopProductId}:`, error.message);
+              await addSyncLog({
+                status: 'error',
+                message: `Failed to update stock in PrestaShop: ${error.message}`,
+                productName: productName,
+                categoryName: categoryName,
+                offerId: offerId,
+                prestashopProductId: prestashopProductId,
+                stockChange: {
+                  from: prestashopStockNum,
+                  to: allegroStockNum
+                },
+                allegroPrice: allegroPrice,
+                prestashopPrice: prestashopPrice
+              }, appUserId);
+              errorCount++;
+            }
+          } else {
+            // Stock is the same - no update needed
+            unchangedCount++;
+            // Only log every 10th unchanged product to reduce console spam
+            if (unchangedCount % 10 === 0) {
+              console.log(`[STOCK UNCHANGED] User ${appUserId}: ${unchangedCount} products with unchanged stock so far...`);
+            }
+            await addSyncLog({
+              status: 'unchanged',
+              message: `Stock unchanged: Allegro=${allegroStockNum}, PrestaShop=${prestashopStockNum} (already in sync)`,
+              productName: productName,
+              categoryName: categoryName,
+              offerId: offerId,
+              prestashopProductId: prestashopProductId,
+              stockChange: {
+                from: prestashopStockNum,
+                to: allegroStockNum
+              },
+              allegroPrice: allegroPrice,
+              prestashopPrice: prestashopPrice
+            }, appUserId);
+          }
+
+          // Price comparison and sync (after stock sync)
+          if (allegroPrice !== null && prestashopPrice !== null) {
+            // Calculate target PrestaShop price using formula: PrestaShop price = Allegro price * X/100
+            const targetPrestashopPrice = (allegroPrice * xRate) / 100;
+            
+            // Compare prices with tolerance for floating point precision
+            const priceDiff = Math.abs(targetPrestashopPrice - prestashopPrice);
+            const priceTolerance = 0.009; // Tolerance for floating point precision (0.009 PLN)
+            // This allows differences of 0.01 PLN (1 grosz) or more to be synced
+            // while ignoring tiny floating point errors
+            
+            if (priceDiff > priceTolerance) {
+              // Prices differ - sync from Allegro to PrestaShop using x_rate formula
+              try {
+                console.log(`[PRICE SYNC] User ${appUserId}: Product ${prestashopProductId} (Offer ${offerId}): Price differs - Allegro=${allegroPrice.toFixed(2)}, Target PrestaShop=${targetPrestashopPrice.toFixed(2)} (x_rate=${xRate}), Current PrestaShop=${prestashopPrice.toFixed(2)}. Syncing...`);
+                
+                // Use full product data that was already fetched (with all fields)
+                // We already have complete product data from the initial fetch above
+                let fullProductForUpdate = fullProduct;
+                
+                // Verify we have all required fields for update
+                if (!fullProductForUpdate || !fullProductForUpdate.name || !fullProductForUpdate.id) {
+                  // If somehow we don't have full product data, fetch it now as fallback
+                  const productDataForUpdate = await prestashopApiRequest(`products/${prestashopProductId}`, 'GET', null, appUserId);
+                  if (productDataForUpdate.product) {
+                    fullProductForUpdate = productDataForUpdate.product;
+                  } else if (productDataForUpdate.products && Array.isArray(productDataForUpdate.products) && productDataForUpdate.products.length > 0) {
+                    fullProductForUpdate = productDataForUpdate.products[0].product || productDataForUpdate.products[0];
+                  } else if (productDataForUpdate.id) {
+                    fullProductForUpdate = productDataForUpdate;
+                  }
+                }
+                
+                if (!fullProductForUpdate || !fullProductForUpdate.name || !fullProductForUpdate.id) {
+                  throw new Error('Failed to fetch complete product data for price update');
+                }
+                
+                // Normalize localized fields to ensure they're in the correct format
+                const normalizedName = normalizeLocalizedField(fullProductForUpdate.name, productName || 'Product');
+                const normalizedDescription = normalizeLocalizedField(fullProductForUpdate.description, '');
+                const normalizedDescriptionShort = normalizeLocalizedField(fullProductForUpdate.description_short, '');
+                const normalizedLinkRewrite = normalizeLocalizedField(fullProductForUpdate.link_rewrite, '');
+                
+                // Handle categories associations
+                let categories = [];
+                if (fullProductForUpdate.associations && fullProductForUpdate.associations.categories) {
+                  const cats = fullProductForUpdate.associations.categories.category;
+                  if (Array.isArray(cats)) {
+                    categories = cats.map(cat => ({ id: String(cat.id || cat) }));
+                  } else if (cats && cats.id) {
+                    categories = [{ id: String(cats.id) }];
+                  }
+                }
+                // If no categories in associations, use id_category_default
+                if (categories.length === 0 && fullProductForUpdate.id_category_default) {
+                  categories = [{ id: String(fullProductForUpdate.id_category_default) }];
+                }
+                
+                // Prepare product data with updated price, preserving all other fields
+                const updatedProductData = {
+                  id: String(prestashopProductId), // Required for PUT/update operations
+                  id_shop_default: String(fullProductForUpdate.id_shop_default || '1'),
+                  id_tax_rules_group: String(fullProductForUpdate.id_tax_rules_group !== undefined ? fullProductForUpdate.id_tax_rules_group : '0'),
+                  id_category_default: String(fullProductForUpdate.id_category_default || '2'),
+                  reference: fullProductForUpdate.reference || '',
+                  name: normalizedName,
+                  description: normalizedDescription,
+                  description_short: normalizedDescriptionShort,
+                  link_rewrite: normalizedLinkRewrite,
+                  price: targetPrestashopPrice.toFixed(2), // Update price using formula: Allegro price * X/100
+                  active: String(fullProductForUpdate.active !== undefined ? fullProductForUpdate.active : '1'),
+                  state: String(fullProductForUpdate.state !== undefined ? fullProductForUpdate.state : '1'),
+                  visibility: fullProductForUpdate.visibility || 'both',
+                  available_for_order: String(fullProductForUpdate.available_for_order !== undefined ? fullProductForUpdate.available_for_order : '1'),
+                  show_price: String(fullProductForUpdate.show_price !== undefined ? fullProductForUpdate.show_price : '1'),
+                  indexed: String(fullProductForUpdate.indexed !== undefined ? fullProductForUpdate.indexed : '1'),
+                  on_sale: String(fullProductForUpdate.on_sale !== undefined ? fullProductForUpdate.on_sale : '0'),
+                  online_only: String(fullProductForUpdate.online_only !== undefined ? fullProductForUpdate.online_only : '0'),
+                  is_virtual: String(fullProductForUpdate.is_virtual !== undefined ? fullProductForUpdate.is_virtual : '0'),
+                  advanced_stock_management: String(fullProductForUpdate.advanced_stock_management !== undefined ? fullProductForUpdate.advanced_stock_management : '0'),
+                  condition: fullProductForUpdate.condition || 'new',
+                  associations: categories.length > 0 ? {
+                    categories: {
+                      category: categories
+                    }
+                  } : undefined
+                };
+                
+                // Build complete XML with all fields preserved, only price updated
+                const productXml = buildProductXml(updatedProductData);
+                await prestashopApiRequest(`products/${prestashopProductId}`, 'PUT', productXml, appUserId);
+                
+                priceSyncedCount++;
+                console.log(`[PRICE SYNC SUCCESS] User ${appUserId}: Product ${prestashopProductId} (Offer ${offerId}): Price updated ${prestashopPrice.toFixed(2)} → ${targetPrestashopPrice.toFixed(2)} PLN`);
+                
+                // Record product change (update existing entry if stock was also changed, otherwise add new)
+                const existingChangeIndex = productChanges.findIndex(
+                  change => change.prestashopProductId === prestashopProductId && 
+                           change.allegroOfferId === offerId
+                );
+                
+                const changeInfo = {
+                  productName: productName || 'Unknown Product',
+                  prestashopProductId: prestashopProductId,
+                  allegroOfferId: offerId,
+                  priceBefore: prestashopPrice,
+                  priceAfter: targetPrestashopPrice,
+                  stockBefore: prestashopStockNum,
+                  stockAfter: allegroStockNum
+                };
+                
+                if (existingChangeIndex >= 0) {
+                  // Update existing entry with price change
+                  productChanges[existingChangeIndex].priceBefore = prestashopPrice;
+                  productChanges[existingChangeIndex].priceAfter = targetPrestashopPrice;
+                } else {
+                  // Add new entry for price change only
+                  productChanges.push(changeInfo);
+                }
+                
+                await addSyncLog({
+                  status: 'success',
+                  message: `Price synced: ${prestashopPrice.toFixed(2)} PLN → ${targetPrestashopPrice.toFixed(2)} PLN (Allegro: ${allegroPrice.toFixed(2)} PLN, x_rate: ${xRate})`,
+                  productName: productName,
+                  categoryName: categoryName,
+                  offerId: offerId,
+                  prestashopProductId: prestashopProductId,
+                  stockChange: {
+                    from: prestashopStockNum,
+                    to: allegroStockNum
+                  },
+                  priceChange: {
+                    from: prestashopPrice,
+                    to: targetPrestashopPrice
+                  },
+                  allegroPrice: allegroPrice,
+                  prestashopPrice: targetPrestashopPrice
+                }, appUserId);
+              } catch (priceError) {
+                console.error(`Error updating PrestaShop price for product ${prestashopProductId}:`, priceError.message);
+                priceErrorCount++;
+                await addSyncLog({
+                  status: 'error',
+                  message: `Failed to sync price: ${priceError.message}`,
+                  productName: productName,
+                  categoryName: categoryName,
+                  offerId: offerId,
+                  prestashopProductId: prestashopProductId,
+                  stockChange: {
+                    from: prestashopStockNum,
+                    to: allegroStockNum
+                  },
+                  priceChange: {
+                    from: prestashopPrice,
+                    to: allegroPrice
+                  },
+                  allegroPrice: allegroPrice,
+                  prestashopPrice: prestashopPrice
+                }, appUserId);
+              }
+            } else {
+              // Prices are the same (within tolerance) - no update needed
+              priceUnchangedCount++;
+              // Note: We don't log every unchanged price to avoid log spam
+              // The price info is already included in stock sync logs above
+            }
+          } else {
+            // One or both prices are missing - skip price sync
+            // Log the reason why price sync was skipped for better visibility
+            let priceSkipReason = '';
+            if (allegroPrice === null && prestashopPrice === null) {
+              priceSkipReason = 'Price data not available in Allegro API response and PrestaShop';
+            } else if (allegroPrice === null) {
+              priceSkipReason = 'Price data not available in Allegro API response (Allegro offer may not have price set)';
+            } else if (prestashopPrice === null) {
+              priceSkipReason = 'Price data not available in PrestaShop';
+            }
+            
+            if (priceSkipReason) {
+              console.log(`Skipping price sync for product ${prestashopProductId} (offer ${offerId}): ${priceSkipReason}`);
+              // Log price skip reason for visibility (stock sync status was already logged above)
+              // Include stock info if available for context
+              await addSyncLog({
+                status: 'info',
+                message: `Price sync skipped: ${priceSkipReason}`,
+                productName: productName,
+                categoryName: categoryName,
+                offerId: offerId,
+                prestashopProductId: prestashopProductId,
+                stockChange: (typeof allegroStockNum !== 'undefined' && typeof prestashopStockNum !== 'undefined') ? {
+                  from: prestashopStockNum,
+                  to: allegroStockNum
+                } : null,
+                allegroPrice: allegroPrice,
+                prestashopPrice: prestashopPrice
+              }, appUserId);
+            }
+          }
+        } catch (error) {
+          const prestashopProductId = prestashopProduct.id?.toString();
+          console.error(`Error processing PrestaShop product ${prestashopProductId} (offer ${offerId || 'unknown'}):`, error.message);
+          console.error(`Full error stack:`, error.stack);
+          
+          // Determine if this is a timeout error
+          const isTimeout = error.code === 'ETIMEDOUT' || 
+                           error.message.includes('timeout') || 
+                           error.message.includes('TIMEOUT') ||
+                           (error.response?.status === 408);
+          
+          const errorMessage = isTimeout
+            ? `Request timed out while processing product. This may indicate slow API response or network issues.`
+            : `Error processing product: ${error.message}`;
+          
+          // Ensure status is updated even if "checking" was set earlier
+          await addSyncLog({
+            status: 'error',
+            message: errorMessage,
+            productName: productName || `Product ID ${prestashopProductId}`,
+            categoryName: categoryName,
+            offerId: offerId,
+            prestashopProductId: prestashopProductId,
+            stockChange: null,
+            allegroPrice: allegroPrice || null,
+            prestashopPrice: prestashopPrice || null
+          }, appUserId);
+          errorCount++;
+        }
+      };
+      
+      // Wrap product processing with timeout to prevent infinite hangs
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error(`Product processing timeout after ${PRODUCT_PROCESSING_TIMEOUT / 1000} seconds`)), PRODUCT_PROCESSING_TIMEOUT)
+      );
+      
+      // Race between product processing and timeout
+      try {
+        await Promise.race([processProduct(), timeoutPromise]);
+      } catch (timeoutError) {
+        // Handle timeout - ensure we log an error status
+        const prestashopProductId = prestashopProduct?.id?.toString() || 'unknown';
+        const isTimeout = timeoutError.message.includes('timeout') || timeoutError.message.includes('TIMEOUT');
+        
+        if (isTimeout) {
+          console.error(`Product processing timeout for product ${prestashopProductId}:`, timeoutError.message);
+          await addSyncLog({
+            status: 'error',
+            message: `Product processing timed out after ${PRODUCT_PROCESSING_TIMEOUT / 1000} seconds. The API may be slow or unresponsive.`,
+            productName: null,
+            categoryName: null,
+            offerId: null,
+            prestashopProductId: prestashopProductId,
+            stockChange: null,
+            allegroPrice: null,
+            prestashopPrice: null
+          }, appUserId);
+          errorCount++;
+        } else {
+          // Re-throw non-timeout errors (they should be handled by processProduct's catch block)
+          throw timeoutError;
+        }
+      }
+    }));
+    
+    const subBatchProcessed = Math.min(i + batchSize, productBatch.length);
+    const subBatchProgress = ((subBatchProcessed / productBatch.length) * 100).toFixed(1);
+    console.log(`[SUB-BATCH COMPLETE] User ${appUserId}: Sub-batch ${subBatchIndex}/${totalSubBatches} completed. Progress: ${subBatchProcessed}/${productBatch.length} (${subBatchProgress}%)`);
+    console.log(`[SUB-BATCH STATS] User ${appUserId}: Running totals in this batch - Stock synced: ${stockSyncedCount}, Price synced: ${priceSyncedCount}, Errors: ${errorCount}, Skipped: ${skippedCount}`);
+    
+    // Add delay between batches to avoid overwhelming APIs and rate limiting
+    if (i + batchSize < productBatch.length && batchDelay > 0) {
+      await new Promise(resolve => setTimeout(resolve, batchDelay));
+    }
+  }
+  
+  console.log(`[PROCESS BATCH COMPLETE] User ${appUserId}: Finished processing batch of ${productBatch.length} products`);
+  console.log(`[PROCESS BATCH FINAL] User ${appUserId}: Final stats - Stock: ${stockSyncedCount} synced, ${unchangedCount} unchanged, ${skippedCount} skipped, ${errorCount} errors`);
+  console.log(`[PROCESS BATCH FINAL] User ${appUserId}: Final stats - Price: ${priceSyncedCount} synced, ${priceUnchangedCount} unchanged, ${priceErrorCount} errors`);
+  
+  return {
+    stockSyncedCount,
+    errorCount,
+    skippedCount,
+    unchangedCount,
+    priceSyncedCount,
+    priceUnchangedCount,
+    priceErrorCount,
+    consecutive403Errors,
+    productChanges
+  };
+}
+
+/**
  * Sync stock and price from Allegro to PrestaShop
  * 
  * How it works:
@@ -7513,6 +8407,8 @@ app.get('/api/export/products.csv', authMiddleware, async (req, res) => {
  * 
  * Optimized: Only syncs products that exist in PrestaShop (by reference field)
  * This is much more efficient than checking all Allegro offers
+ * 
+ * For products > 200, divides into batches of 200 and processes sequentially
  */
 async function syncStockFromAllegroToPrestashop(appUserId = null, xRate = null) {
   if (!appUserId) {
@@ -7690,18 +8586,49 @@ async function syncStockFromAllegroToPrestashop(appUserId = null, xRate = null) 
   const productChanges = []; // Track product changes (price/stock) for this sync
 
   try {
-    console.log('Starting stock & price sync from Allegro to PrestaShop...');
-    console.log('Fetching PrestaShop products and syncing only existing products...');
+    console.log(`[SYNC START] User ${appUserId}: Starting stock & price sync from Allegro to PrestaShop...`);
+    console.log(`[SYNC START] User ${appUserId}: Using x_rate=${xRate} (PrestaShop price = Allegro price * ${xRate}/100)`);
+    console.log(`[FETCH PRODUCTS] User ${appUserId}: Fetching PrestaShop products and syncing only existing products...`);
     
-    // Fetch all PrestaShop products (only products that exist in PrestaShop)
+    // Step 1: Get total product count from API header
+    let totalProducts = 0;
+    const limit = 1000; // Maximum allowed by API
+    try {
+      console.log(`[FETCH PRODUCTS] User ${appUserId}: Getting total product count from API header...`);
+      // PrestaShop format: limit=offset,count (comma-separated)
+      const countResponse = await prestashopApiRequest('products?limit=0,1', 'GET', null, appUserId, true); // Pass true to get headers
+      totalProducts = countResponse.totalCount || 0;
+      
+      if (totalProducts === 0) {
+        // Try alternative: check response headers directly
+        // Note: prestashopApiRequest might need to return headers
+        console.log(`[FETCH PRODUCTS] User ${appUserId}: Total count not in response, will fetch until empty response.`);
+      } else {
+        console.log(`[FETCH PRODUCTS] User ${appUserId}: Total products in PrestaShop: ${totalProducts}`);
+      }
+    } catch (countError) {
+      console.warn(`[FETCH PRODUCTS] User ${appUserId}: Could not get total count, will fetch until empty: ${countError.message}`);
+    }
+    
+    // Step 2: Calculate how many pages we need
+    const totalPages = totalProducts > 0 ? Math.ceil(totalProducts / limit) : null;
+    if (totalPages !== null) {
+      console.log(`[FETCH PRODUCTS] User ${appUserId}: Need to fetch ${totalPages} page(s) (${totalProducts} products ÷ ${limit} per page)`);
+    }
+    
+    // Step 3: Fetch all products
     let allPrestashopProducts = [];
     let offset = 0;
-    const limit = 1000; // Maximum allowed by API
-    let hasMore = true;
+    let pageCount = 0;
     
-    while (hasMore) {
+    while (true) {
       try {
-        const data = await prestashopApiRequest(`products?limit=${limit}${offset > 0 ? `&offset=${offset}` : ''}`, 'GET', null, appUserId);
+        pageCount++;
+        const expectedPage = totalPages !== null ? `${pageCount}/${totalPages}` : pageCount.toString();
+        console.log(`[FETCH PRODUCTS] User ${appUserId}: Fetching page ${expectedPage} (offset: ${offset}, limit: ${limit})...`);
+        
+        // PrestaShop uses format: limit=offset,count (comma-separated, not separate parameters)
+        const data = await prestashopApiRequest(`products?limit=${offset},${limit}`, 'GET', null, appUserId);
         
         let products = [];
         if (data.products) {
@@ -7717,27 +8644,40 @@ async function syncStockFromAllegroToPrestashop(appUserId = null, xRate = null) 
         }
 
         if (products.length === 0) {
-          hasMore = false;
-        } else {
-          allPrestashopProducts = allPrestashopProducts.concat(products);
-          if (products.length < limit) {
-            hasMore = false;
-          } else {
-            offset += limit;
-          }
+          console.log(`[FETCH PRODUCTS] User ${appUserId}: Page ${pageCount} returned 0 products. Fetch complete.`);
+          break;
         }
+        
+        allPrestashopProducts = allPrestashopProducts.concat(products);
+        console.log(`[FETCH PRODUCTS] User ${appUserId}: Page ${pageCount} fetched ${products.length} products. Total so far: ${allPrestashopProducts.length}`);
+        
+        // If we got fewer products than limit, we've reached the end
+        if (products.length < limit) {
+          console.log(`[FETCH PRODUCTS] User ${appUserId}: Last page reached (${products.length} < ${limit}). Fetch complete.`);
+          break;
+        }
+        
+        // If we know total pages and reached it, stop
+        if (totalPages !== null && pageCount >= totalPages) {
+          console.log(`[FETCH PRODUCTS] User ${appUserId}: Reached expected total pages (${totalPages}). Fetch complete.`);
+          break;
+        }
+        
+        // Move to next page
+        offset += limit;
       } catch (fetchError) {
-        console.error('Error fetching PrestaShop products:', fetchError.message);
-        // If we got some products, continue with what we have
+        console.error(`[FETCH PRODUCTS ERROR] User ${appUserId}: Error fetching PrestaShop products page ${pageCount}:`, fetchError.message);
+        // If we got some products, use what we have
         if (allPrestashopProducts.length > 0) {
-          hasMore = false;
+          console.log(`[FETCH PRODUCTS] User ${appUserId}: Continuing with ${allPrestashopProducts.length} products already fetched.`);
+          break;
         } else {
           throw fetchError;
         }
       }
     }
     
-    console.log(`Found ${allPrestashopProducts.length} PrestaShop products to check for stock sync`);
+    console.log(`[FETCH PRODUCTS COMPLETE] User ${appUserId}: Found ${allPrestashopProducts.length} PrestaShop products to check for stock sync`);
     
     // Check if there are any products before logging
     if (allPrestashopProducts.length === 0) {
@@ -7759,834 +8699,158 @@ async function syncStockFromAllegroToPrestashop(appUserId = null, xRate = null) 
       totalProductsChecked: allPrestashopProducts.length
     }, appUserId);
 
+    // Determine if we need to split into batches of 200
+    const MAX_BATCH_SIZE = 200;
+    const needsBatching = allPrestashopProducts.length > MAX_BATCH_SIZE;
+    const totalProductCount = allPrestashopProducts.length;
+    
+    if (needsBatching) {
+      const totalBatches = Math.ceil(totalProductCount / MAX_BATCH_SIZE);
+      console.log(`[BATCHING] User ${appUserId}: Large product count detected (${totalProductCount} products). Dividing into ${totalBatches} batches of up to ${MAX_BATCH_SIZE} products each. Processing sequentially...`);
+      await addSyncLog({
+        status: 'info',
+        message: `Large product count detected (${totalProductCount} products). Dividing into ${totalBatches} batches of up to ${MAX_BATCH_SIZE} products each. Processing sequentially...`,
+        productName: null,
+        offerId: null,
+        prestashopProductId: null,
+        stockChange: null,
+        totalProductsChecked: totalProductCount
+      }, appUserId);
+    } else {
+      console.log(`[BATCHING] User ${appUserId}: Product count (${totalProductCount}) <= ${MAX_BATCH_SIZE}. Processing in single batch.`);
+    }
+
     // Process in batches to avoid overwhelming the API
     // Optimized batch size for better performance (can be adjusted via env var)
     const batchSize = parseInt(process.env.SYNC_BATCH_SIZE) || 20; // Increased from 10 to 20
     const batchDelay = parseInt(process.env.SYNC_BATCH_DELAY_MS) || 100; // Delay between batches (ms)
+    console.log(`[BATCH CONFIG] User ${appUserId}: Using sub-batch size: ${batchSize} products, delay: ${batchDelay}ms between sub-batches`);
     
-    for (let i = 0; i < allPrestashopProducts.length; i += batchSize) {
-      // Stop if we've hit too many consecutive 403 errors
-      if (consecutive403Errors >= MAX_CONSECUTIVE_403) {
+    // If product count > 200, process in batches of 200, otherwise process normally
+    if (needsBatching) {
+      // Process in batches of 200
+      const productBatchSize = MAX_BATCH_SIZE;
+      let currentBatchIndex = 0;
+      
+      for (let batchStart = 0; batchStart < allPrestashopProducts.length; batchStart += productBatchSize) {
+        currentBatchIndex++;
+        const batchEnd = Math.min(batchStart + productBatchSize, allPrestashopProducts.length);
+        const productBatch = allPrestashopProducts.slice(batchStart, batchEnd);
+        const totalBatches = Math.ceil(totalProductCount / productBatchSize);
+        
+        console.log(`[BATCH START] User ${appUserId}: Processing batch ${currentBatchIndex}/${totalBatches}: Products ${batchStart + 1}-${batchEnd} of ${totalProductCount} (${productBatch.length} products)`);
         await addSyncLog({
-          status: 'error',
-          message: `Stopped sync due to multiple authentication errors. Please reconnect your Allegro account in the Settings tab.`,
+          status: 'info',
+          message: `Processing batch ${currentBatchIndex}/${totalBatches}: Products ${batchStart + 1}-${batchEnd} of ${totalProductCount}...`,
           productName: null,
           offerId: null,
           prestashopProductId: null,
-          stockChange: null
+          stockChange: null,
+          totalProductsChecked: totalProductCount
         }, appUserId);
-        break;
-      }
-      
-      const batch = allPrestashopProducts.slice(i, i + batchSize);
-      
-      // Process products with Promise.allSettled() so one slow product doesn't block others
-      // Each product has its own timeout wrapper to prevent infinite hangs
-      const PRODUCT_PROCESSING_TIMEOUT = parseInt(process.env.PRODUCT_PROCESSING_TIMEOUT_MS) || 45000; // 45 seconds per product (default)
-      
-      await Promise.allSettled(batch.map(async (prestashopProduct) => {
-        // Wrap entire product processing in a timeout to prevent hanging
-        const processProduct = async () => {
-          // Initialize variables for error handling
-          let productName = null;
-          let categoryName = null;
-          let offerId = null;
-          let prestashopPrice = null;
-          let allegroPrice = null;
-          
-          try {
-            const prestashopProductId = prestashopProduct.id?.toString();
-          if (!prestashopProductId) {
-            skippedCount++;
-            return;
-          }
-          
-          // Fetch full product details - list endpoint only returns basic fields (doesn't include reference)
-          // We need to fetch individual product to get all fields (reference, name, price, description, etc.)
-          // Always fetch full product data to ensure we have all fields for price sync operations
-          let fullProduct = prestashopProduct;
-          try {
-            // Fetch full product data without display parameter to get all fields
-            // This ensures we have complete product info for price sync operations
-            const productData = await prestashopApiRequest(`products/${prestashopProductId}`, 'GET', null, appUserId);
-            
-            // PrestaShop returns: { product: {...} } or { products: [{ product: {...} }] }
-            if (productData.product) {
-              fullProduct = productData.product;
-            } else if (productData.products && Array.isArray(productData.products) && productData.products.length > 0) {
-              fullProduct = productData.products[0].product || productData.products[0];
-            } else if (productData.id) {
-              fullProduct = productData;
-            }
-            
-            // Extract price from PrestaShop product
-            if (fullProduct.price !== undefined && fullProduct.price !== null) {
-              const priceValue = fullProduct.price;
-              if (typeof priceValue === 'string' || typeof priceValue === 'number') {
-                prestashopPrice = parseFloat(priceValue) || null;
-              }
-            }
-          } catch (fetchError) {
-            console.warn(`Failed to fetch full details for product ${prestashopProductId}, using basic data:`, fetchError.message);
-            // Continue with basic product data if full fetch fails
-          }
-          
-          // Get product name from PrestaShop using the same logic as CSV export
-          productName = extractProductNameFromPrestashop(fullProduct);
-          
-          // Debug logging if product name extraction fails (only log first few to avoid spam)
-          if (!productName && fullProduct && skippedCount < 3) {
-            console.log(`Product name extraction failed for product ${prestashopProductId}. Product data structure:`, JSON.stringify({
-              hasName: !!fullProduct.name,
-              nameType: typeof fullProduct.name,
-              nameIsArray: Array.isArray(fullProduct.name),
-              nameValue: fullProduct.name ? (typeof fullProduct.name === 'string' ? fullProduct.name.substring(0, 100) : JSON.stringify(fullProduct.name).substring(0, 200)) : null
-            }, null, 2));
-          }
-          
-          // Get category name from PrestaShop
-          categoryName = await extractCategoryNameFromPrestashop(fullProduct);
-          
-          // Get reference field (Allegro offer ID) from PrestaShop product
-          // Handle different PrestaShop API response structures
-          let reference = fullProduct.reference || fullProduct.product?.reference;
-          
-          if (!reference || (typeof reference === 'string' && reference.trim() === '')) {
-            // Product has no reference (Allegro offer ID) - skip it
-            skippedCount++;
-            await addSyncLog({
-              status: 'skipped',
-              message: `Skipped: No Allegro offer ID (reference) found in PrestaShop product`,
-              productName: productName || `Product ID ${prestashopProductId}`,
-              categoryName: categoryName,
-              offerId: null,
-              prestashopProductId: prestashopProductId,
-              stockChange: null,
-              allegroPrice: null,
-              prestashopPrice: prestashopPrice
-            }, appUserId);
-            return;
-          }
-          
-          // Convert reference to string and validate it's a valid Allegro offer ID (numeric)
-          const offerId = reference.toString().trim();
-          
-          // Validate offer ID format (Allegro offer IDs are numeric)
-          if (!/^\d+$/.test(offerId)) {
-            skippedCount++;
-            await addSyncLog({
-              status: 'skipped',
-              message: `Skipped: Invalid Allegro offer ID format in reference field: "${offerId}"`,
-              productName: productName || `Product ID ${prestashopProductId}`,
-              offerId: offerId,
-              prestashopProductId: prestashopProductId,
-              stockChange: null,
-              allegroPrice: null,
-              prestashopPrice: prestashopPrice
-            }, appUserId);
-            return;
-          }
-          
-          // Don't set fallback here - let the frontend handle it
-          // This way we can distinguish between actual product names and fallbacks
-
-          // Get current stock and price from Allegro for this offer ID
-          // Use the new /sale/product-offers/{offerId} endpoint (old /sale/offers/{offerId} was deprecated in 2024)
-          // Try to get stock and price from the parts endpoint first (more efficient), fallback to full offer data
-          let allegroStock = 0;
-          let publicationStatus = null;
-          try {
-            // First try the parts endpoint for stock and price information (more efficient)
-            // This endpoint allows fetching only specific parts like stock and price without the full offer data
-            // Format: ?include=stock&include=price (multiple include parameters)
-            let stockData = null;
-            let priceData = null;
-            try {
-              // Pass include as array - axios will convert to multiple query params: ?include=stock&include=price
-              const partsData = await allegroApiRequest(`/sale/product-offers/${offerId}/parts`, { include: ['stock', 'price', 'publication'] }, true, {}, appUserId);
-              // Check if stock information is in the parts response
-              if (partsData.stock) {
-                stockData = partsData.stock;
-              }
-              // Check if price information is in the parts response
-              if (partsData.price || partsData.sellingMode?.price) {
-                priceData = partsData.price || partsData.sellingMode?.price;
-              }
-              // Check if publication status is in the parts response
-              if (partsData.publication?.status) {
-                publicationStatus = partsData.publication.status;
-              }
-            } catch (partsError) {
-              // If parts endpoint fails (might not be available or might need different params), fall back to full offer data
-              // This is expected for some API versions, so we don't log it as an error
-            }
-            
-            // If we didn't get stock, price, or publication status from parts, fetch full offer data
-            if (!stockData || !priceData || !publicationStatus) {
-              const offerData = await allegroApiRequest(`/sale/product-offers/${offerId}`, {}, true, {}, appUserId);
-              // Stock is in stock.available according to Allegro API documentation
-              if (!stockData && offerData.stock) {
-                stockData = offerData.stock;
-              }
-              // Price is in sellingMode.price.amount according to Allegro API documentation
-              if (!priceData && (offerData.sellingMode?.price || offerData.price)) {
-                priceData = offerData.sellingMode?.price || offerData.price;
-              }
-              // Publication status is in publication.status according to Allegro API documentation
-              if (!publicationStatus && offerData.publication?.status) {
-                publicationStatus = offerData.publication.status;
-              }
-            }
-            
-            // Extract stock value from stock object
-            if (stockData && stockData.available !== undefined) {
-              allegroStock = parseInt(stockData.available) || 0;
-            }
-            
-            // If product status is "ENDED", set stock to 0
-            if (publicationStatus === 'ENDED') {
-              allegroStock = 0;
-            }
-            
-            // Extract price value from price object
-            if (priceData) {
-              if (typeof priceData === 'object') {
-                allegroPrice = priceData.amount || priceData.value || null;
-              } else if (typeof priceData === 'number' || typeof priceData === 'string') {
-                allegroPrice = priceData;
-              }
-              // Convert to number if it's a string
-              if (allegroPrice !== null && typeof allegroPrice === 'string') {
-                allegroPrice = parseFloat(allegroPrice) || null;
-              }
-            }
-            
-            // Reset 403 counter on success
-            consecutive403Errors = 0;
-            
-            // Log that we're checking this product - now with the fetched price included
-            let checkingMessage = `Checking stock and price for Allegro offer ID: ${offerId}`;
-            if (allegroPrice === null) {
-              checkingMessage += ' (Price data not found in Allegro API response)';
-            }
-            if (prestashopPrice === null) {
-              checkingMessage += ' (Price data not found in PrestaShop)';
-            }
-            await addSyncLog({
-              status: 'checking',
-              message: checkingMessage,
-              productName: productName,
-              categoryName: categoryName,
-              offerId: offerId,
-              prestashopProductId: prestashopProductId,
-              stockChange: null,
-              allegroPrice: allegroPrice, // Include the fetched price
-              prestashopPrice: prestashopPrice
-            }, appUserId);
-          } catch (error) {
-            console.error(`Error fetching Allegro offer ${offerId} (from PrestaShop product ${prestashopProductId} reference):`, error.message);
-            
-            // Check if this is a 403 error, 404 (offer not found), or deprecated endpoint error
-            const is403Error = error.response?.status === 403 || error.status === 403;
-            const is404Error = error.response?.status === 404 || error.status === 404;
-            const isDeprecatedError = error.response?.data?.userMessage?.includes('no longer supported') || 
-                                     error.response?.data?.errors?.some(e => e.userMessage?.includes('no longer supported'));
-            
-            if (is403Error || isDeprecatedError) {
-              consecutive403Errors++;
-            } else {
-              consecutive403Errors = 0; // Reset counter for non-403 errors
-            }
-            
-            // Provide more specific error message
-            let errorMessage = error.message;
-            if (is404Error) {
-              errorMessage = `Allegro offer ID ${offerId} not found. The offer may have been deleted or the reference field in PrestaShop is incorrect.`;
-            } else if (isDeprecatedError) {
-              errorMessage = 'This endpoint is no longer supported by Allegro. Please update the application.';
-            } else if (is403Error) {
-              errorMessage = 'Access forbidden. OAuth token expired or missing permissions. Please reconnect your Allegro account in the Settings tab.';
-            } else if (error.message.includes('OAuth')) {
-              errorMessage = 'OAuth authentication required. Please connect your Allegro account in the Settings tab.';
-            }
-            
-            await addSyncLog({
-              status: 'error',
-              message: `Failed to fetch stock from Allegro (offer ID: ${offerId}): ${errorMessage}`,
-              productName: productName,
-              categoryName: categoryName,
-              offerId: offerId,
-              prestashopProductId: prestashopProductId,
-              stockChange: null,
-              allegroPrice: null,
-              prestashopPrice: prestashopPrice
-            }, appUserId);
-            errorCount++;
-            return;
-          }
-
-          // Get current stock from PrestaShop
-          // Filter endpoint only returns ID, so we need to fetch full record by ID
-          let prestashopStock = 0;
-          try {
-            // Add timeout wrapper to prevent hanging indefinitely
-            const stockFetchPromise = prestashopApiRequest(`stock_availables?filter[id_product]=[${prestashopProductId}]&filter[id_product_attribute]=[0]`, 'GET', null, appUserId);
-            const timeoutPromise = new Promise((_, reject) => 
-              setTimeout(() => reject(new Error('PrestaShop API request timeout after 20 seconds')), 20000)
-            );
-            const stockData = await Promise.race([stockFetchPromise, timeoutPromise]);
-            
-            // Extract stock_available ID from the filter response
-            let stockAvailableId = null;
-            if (stockData.stock_availables) {
-              const stocks = Array.isArray(stockData.stock_availables) 
-                ? stockData.stock_availables 
-                : [stockData.stock_availables];
-              
-              if (stocks.length > 0) {
-                stockAvailableId = stocks[0].stock_available?.id || stocks[0].id;
-              }
-            } else if (stockData.stock_available) {
-              stockAvailableId = stockData.stock_available.id;
-            }
-            
-            // Fetch full stock_available record to get quantity
-            if (stockAvailableId) {
-              try {
-                const fullStockData = await prestashopApiRequest(`stock_availables/${stockAvailableId}`, 'GET', null, appUserId);
-                
-                if (fullStockData.stock_available) {
-                  const quantity = fullStockData.stock_available.quantity;
-                  if (quantity !== undefined && quantity !== null) {
-                    prestashopStock = parseInt(quantity);
-                    // Validate parsed value
-                    if (isNaN(prestashopStock)) {
-                      console.warn(`Invalid stock quantity format for product ${prestashopProductId}: "${quantity}". Defaulting to 0.`);
-                      prestashopStock = 0;
-                    }
-                  } else {
-                    console.warn(`No quantity field found in full stock data for product ${prestashopProductId}`);
-                    prestashopStock = 0;
-                  }
-                } else if (fullStockData.quantity !== undefined && fullStockData.quantity !== null) {
-                  prestashopStock = parseInt(fullStockData.quantity) || 0;
-                } else {
-                  console.warn(`No quantity field found in full stock data for product ${prestashopProductId}. Response:`, JSON.stringify(fullStockData).substring(0, 200));
-                  prestashopStock = 0;
-                }
-              } catch (fetchError) {
-                console.warn(`Failed to fetch full stock_available details for product ${prestashopProductId}:`, fetchError.message);
-                // Try to get quantity from the initial response if available (fallback)
-                if (stockData.stock_availables) {
-                  const stocks = Array.isArray(stockData.stock_availables) 
-                    ? stockData.stock_availables 
-                    : [stockData.stock_availables];
-                  if (stocks.length > 0) {
-                    const stock = stocks[0].stock_available || stocks[0];
-                    const quantity = stock.quantity;
-                    if (quantity !== undefined && quantity !== null) {
-                      prestashopStock = parseInt(quantity) || 0;
-                    }
-                  }
-                }
-              }
-            } else {
-              console.warn(`No stock_available ID found for product ${prestashopProductId}. Response:`, JSON.stringify(stockData).substring(0, 300));
-              prestashopStock = 0;
-            }
-          } catch (error) {
-            console.error(`Error fetching PrestaShop stock for product ${prestashopProductId}:`, error.message);
-            if (error.response?.data) {
-              console.error(`PrestaShop API error details:`, JSON.stringify(error.response.data).substring(0, 300));
-            }
-            
-            // Determine if this is a timeout error
-            const isTimeout = error.code === 'ETIMEDOUT' || 
-                             error.message.includes('timeout') || 
-                             error.message.includes('TIMEOUT') ||
-                             (error.response?.status === 408);
-            
-            const errorMessage = isTimeout 
-              ? `PrestaShop API request timed out. The server may be slow or unresponsive. Please check your PrestaShop server status.`
-              : `Failed to fetch stock from PrestaShop: ${error.message}`;
-            
-            await addSyncLog({
-              status: 'error',
-              message: errorMessage,
-              productName: productName,
-              categoryName: categoryName,
-              offerId: offerId,
-              prestashopProductId: prestashopProductId,
-              stockChange: null,
-              allegroPrice: allegroPrice,
-              prestashopPrice: prestashopPrice
-            }, appUserId);
-            errorCount++;
-            return;
-          }
-
-          // Only update if stock has changed
-          // Use strict comparison with type coercion to handle string vs number differences
-          const allegroStockNum = parseInt(allegroStock) || 0;
-          const prestashopStockNum = parseInt(prestashopStock) || 0;
-          
-          // Log stock comparison for debugging
-          console.log(`Stock comparison for product ${prestashopProductId} (Allegro offer ${offerId}): Allegro=${allegroStockNum}, PrestaShop=${prestashopStockNum}`);
-          
-          // Only sync if stocks differ (Allegro is the source of truth)
-          if (allegroStockNum !== prestashopStockNum) {
-            console.log(`Stock differs: Allegro=${allegroStockNum}, PrestaShop=${prestashopStockNum}. Syncing from Allegro to PrestaShop...`);
-            try {
-              // Get stock available ID (filter by id_product_attribute=0 to get base product stock)
-              const stockData = await prestashopApiRequest(`stock_availables?filter[id_product]=[${prestashopProductId}]&filter[id_product_attribute]=[0]`, 'GET', null, appUserId);
-              let stockAvailableId = null;
-              
-              if (stockData.stock_availables) {
-                if (Array.isArray(stockData.stock_availables) && stockData.stock_availables.length > 0) {
-                  stockAvailableId = stockData.stock_availables[0].stock_available?.id || stockData.stock_availables[0].id;
-                } else if (stockData.stock_availables.stock_available) {
-                  stockAvailableId = stockData.stock_availables.stock_available.id;
-                }
-              } else if (stockData.stock_available) {
-                stockAvailableId = stockData.stock_available.id;
-              }
-
-              if (stockAvailableId) {
-                // Update existing stock
-                const stockXml = buildStockAvailableXml({
-                  id: stockAvailableId,
-                  quantity: allegroStockNum,
-                  id_product: prestashopProductId
-                });
-                await prestashopApiRequest(`stock_availables/${stockAvailableId}`, 'PUT', stockXml, appUserId);
-              } else {
-                // Stock entry doesn't exist - PrestaShop API doesn't allow POST for stock_availables
-                // Try to trigger stock entry creation by updating the product
-                // This sometimes causes PrestaShop to automatically create the stock entry
-                try {
-                  console.log(`Attempting to trigger stock entry creation for product ${prestashopProductId} by updating product...`);
-                  const productData = await prestashopApiRequest(`products/${prestashopProductId}`, 'GET', null, appUserId);
-                  
-                  if (productData.product) {
-                    const product = productData.product;
-                    // Update product with minimal change to trigger stock entry creation
-                    // Enable stock management if not already enabled
-                    const updateXml = `<?xml version="1.0" encoding="UTF-8"?>
-<prestashop xmlns:xlink="http://www.w3.org/1999/xlink">
-  <product>
-    <id><![CDATA[${prestashopProductId}]]></id>
-    <advanced_stock_management><![CDATA[0]]></advanced_stock_management>
-  </product>
-</prestashop>`;
-                    await prestashopApiRequest(`products/${prestashopProductId}`, 'PUT', updateXml, appUserId);
-                    
-                    // Wait a moment for PrestaShop to process
-                    await new Promise(resolve => setTimeout(resolve, 500));
-                    
-                    // Check again if stock entry was created (filter by id_product_attribute=0 to get base product stock)
-                    const stockDataRetry = await prestashopApiRequest(`stock_availables?filter[id_product]=[${prestashopProductId}]&filter[id_product_attribute]=[0]`, 'GET', null, appUserId);
-                    let stockAvailableIdRetry = null;
-                    
-                    if (stockDataRetry.stock_availables) {
-                      if (Array.isArray(stockDataRetry.stock_availables) && stockDataRetry.stock_availables.length > 0) {
-                        stockAvailableIdRetry = stockDataRetry.stock_availables[0].stock_available?.id || stockDataRetry.stock_availables[0].id;
-                      } else if (stockDataRetry.stock_availables.stock_available) {
-                        stockAvailableIdRetry = stockDataRetry.stock_availables.stock_available.id;
-                      }
-                    } else if (stockDataRetry.stock_available) {
-                      stockAvailableIdRetry = stockDataRetry.stock_available.id;
-                    }
-                    
-                    if (stockAvailableIdRetry) {
-                      // Stock entry was created! Now update it
-                      const stockXml = buildStockAvailableXml({
-                        id: stockAvailableIdRetry,
-                        quantity: allegroStockNum,
-                        id_product: prestashopProductId
-                      });
-                      await prestashopApiRequest(`stock_availables/${stockAvailableIdRetry}`, 'PUT', stockXml, appUserId);
-                      
-                      stockSyncedCount++;
-                      
-                      // Record product change
-                      productChanges.push({
-                        productName: productName || 'Unknown Product',
-                        prestashopProductId: prestashopProductId,
-                        allegroOfferId: offerId,
-                        priceBefore: prestashopPrice,
-                        priceAfter: prestashopPrice, // Price unchanged in this case
-                        stockBefore: prestashopStockNum,
-                        stockAfter: allegroStockNum
-                      });
-                      
-                      await addSyncLog({
-                        status: 'success',
-                        message: `Stock synced from Allegro to PrestaShop: ${prestashopStockNum} → ${allegroStockNum} (stock entry created automatically)`,
-                        productName: productName,
-                        categoryName: categoryName,
-                        offerId: offerId,
-                        prestashopProductId: prestashopProductId,
-                        stockChange: {
-                          from: prestashopStockNum,
-                          to: allegroStockNum
-                        },
-                        allegroPrice: allegroPrice,
-                        prestashopPrice: prestashopPrice
-                      }, appUserId);
-                      return;
-                    }
-                  }
-                } catch (triggerError) {
-                  console.warn(`Failed to trigger stock entry creation for product ${prestashopProductId}:`, triggerError.message);
-                }
-                
-                // If we get here, stock entry still doesn't exist
-                console.warn(`Stock entry not found for product ${prestashopProductId}. Stock entries should be created automatically when products are created.`);
-                await addSyncLog({
-                  status: 'warning',
-                  message: `Stock entry not found for product. Please enable stock management for this product in PrestaShop back office, or recreate the product.`,
-                  productName: productName,
-                  categoryName: categoryName,
-                  offerId: offerId,
-                  prestashopProductId: prestashopProductId,
-                  stockChange: null,
-                  allegroPrice: allegroPrice,
-                  prestashopPrice: prestashopPrice
-                }, appUserId);
-                skippedCount++;
-                return;
-              }
-
-              stockSyncedCount++;
-              
-              // Record product change
-              productChanges.push({
-                productName: productName || 'Unknown Product',
-                prestashopProductId: prestashopProductId,
-                allegroOfferId: offerId,
-                priceBefore: prestashopPrice,
-                priceAfter: prestashopPrice, // Price unchanged in this case
-                stockBefore: prestashopStockNum,
-                stockAfter: allegroStockNum
-              });
-              
-              await addSyncLog({
-                status: 'success',
-                message: `Stock synced from Allegro to PrestaShop: ${prestashopStockNum} → ${allegroStockNum}`,
-                productName: productName,
-                categoryName: categoryName,
-                offerId: offerId,
-                prestashopProductId: prestashopProductId,
-                stockChange: {
-                  from: prestashopStockNum,
-                  to: allegroStockNum
-                },
-                allegroPrice: allegroPrice,
-                prestashopPrice: prestashopPrice
-              }, appUserId);
-            } catch (error) {
-              console.error(`Error updating PrestaShop stock for product ${prestashopProductId}:`, error.message);
-              await addSyncLog({
-                status: 'error',
-                message: `Failed to update stock in PrestaShop: ${error.message}`,
-                productName: productName,
-                categoryName: categoryName,
-                offerId: offerId,
-                prestashopProductId: prestashopProductId,
-                stockChange: {
-                  from: prestashopStockNum,
-                  to: allegroStockNum
-                },
-                allegroPrice: allegroPrice,
-                prestashopPrice: prestashopPrice
-              }, appUserId);
-              errorCount++;
-            }
-          } else {
-            // Stock is the same - no update needed
-            unchangedCount++;
-            await addSyncLog({
-              status: 'unchanged',
-              message: `Stock unchanged: Allegro=${allegroStockNum}, PrestaShop=${prestashopStockNum} (already in sync)`,
-              productName: productName,
-              categoryName: categoryName,
-              offerId: offerId,
-              prestashopProductId: prestashopProductId,
-              stockChange: {
-                from: prestashopStockNum,
-                to: allegroStockNum
-              },
-              allegroPrice: allegroPrice,
-              prestashopPrice: prestashopPrice
-            }, appUserId);
-          }
-
-          // Price comparison and sync (after stock sync)
-          if (allegroPrice !== null && prestashopPrice !== null) {
-            // Calculate target PrestaShop price using formula: PrestaShop price = Allegro price * X/100
-            const targetPrestashopPrice = (allegroPrice * xRate) / 100;
-            
-            // Compare prices with tolerance for floating point precision
-            const priceDiff = Math.abs(targetPrestashopPrice - prestashopPrice);
-            const priceTolerance = 0.009; // Tolerance for floating point precision (0.009 PLN)
-            // This allows differences of 0.01 PLN (1 grosz) or more to be synced
-            // while ignoring tiny floating point errors
-            
-            if (priceDiff > priceTolerance) {
-              // Prices differ - sync from Allegro to PrestaShop using x_rate formula
-              try {
-                console.log(`Price differs for product ${prestashopProductId} (Allegro offer ${offerId}): Allegro=${allegroPrice.toFixed(2)}, Target PrestaShop=${targetPrestashopPrice.toFixed(2)} (x_rate=${xRate}), Current PrestaShop=${prestashopPrice.toFixed(2)}. Syncing...`);
-                
-                // Use full product data that was already fetched (with all fields)
-                // We already have complete product data from the initial fetch above
-                let fullProductForUpdate = fullProduct;
-                
-                // Verify we have all required fields for update
-                if (!fullProductForUpdate || !fullProductForUpdate.name || !fullProductForUpdate.id) {
-                  // If somehow we don't have full product data, fetch it now as fallback
-                  const productDataForUpdate = await prestashopApiRequest(`products/${prestashopProductId}`, 'GET', null, appUserId);
-                  if (productDataForUpdate.product) {
-                    fullProductForUpdate = productDataForUpdate.product;
-                  } else if (productDataForUpdate.products && Array.isArray(productDataForUpdate.products) && productDataForUpdate.products.length > 0) {
-                    fullProductForUpdate = productDataForUpdate.products[0].product || productDataForUpdate.products[0];
-                  } else if (productDataForUpdate.id) {
-                    fullProductForUpdate = productDataForUpdate;
-                  }
-                }
-                
-                if (!fullProductForUpdate || !fullProductForUpdate.name || !fullProductForUpdate.id) {
-                  throw new Error('Failed to fetch complete product data for price update');
-                }
-                
-                // Normalize localized fields to ensure they're in the correct format
-                const normalizedName = normalizeLocalizedField(fullProductForUpdate.name, productName || 'Product');
-                const normalizedDescription = normalizeLocalizedField(fullProductForUpdate.description, '');
-                const normalizedDescriptionShort = normalizeLocalizedField(fullProductForUpdate.description_short, '');
-                const normalizedLinkRewrite = normalizeLocalizedField(fullProductForUpdate.link_rewrite, '');
-                
-                // Handle categories associations
-                let categories = [];
-                if (fullProductForUpdate.associations && fullProductForUpdate.associations.categories) {
-                  const cats = fullProductForUpdate.associations.categories.category;
-                  if (Array.isArray(cats)) {
-                    categories = cats.map(cat => ({ id: String(cat.id || cat) }));
-                  } else if (cats && cats.id) {
-                    categories = [{ id: String(cats.id) }];
-                  }
-                }
-                // If no categories in associations, use id_category_default
-                if (categories.length === 0 && fullProductForUpdate.id_category_default) {
-                  categories = [{ id: String(fullProductForUpdate.id_category_default) }];
-                }
-                
-                // Prepare product data with updated price, preserving all other fields
-                const updatedProductData = {
-                  id: String(prestashopProductId), // Required for PUT/update operations
-                  id_shop_default: String(fullProductForUpdate.id_shop_default || '1'),
-                  id_tax_rules_group: String(fullProductForUpdate.id_tax_rules_group !== undefined ? fullProductForUpdate.id_tax_rules_group : '0'),
-                  id_category_default: String(fullProductForUpdate.id_category_default || '2'),
-                  reference: fullProductForUpdate.reference || '',
-                  name: normalizedName,
-                  description: normalizedDescription,
-                  description_short: normalizedDescriptionShort,
-                  link_rewrite: normalizedLinkRewrite,
-                  price: targetPrestashopPrice.toFixed(2), // Update price using formula: Allegro price * X/100
-                  active: String(fullProductForUpdate.active !== undefined ? fullProductForUpdate.active : '1'),
-                  state: String(fullProductForUpdate.state !== undefined ? fullProductForUpdate.state : '1'),
-                  visibility: fullProductForUpdate.visibility || 'both',
-                  available_for_order: String(fullProductForUpdate.available_for_order !== undefined ? fullProductForUpdate.available_for_order : '1'),
-                  show_price: String(fullProductForUpdate.show_price !== undefined ? fullProductForUpdate.show_price : '1'),
-                  indexed: String(fullProductForUpdate.indexed !== undefined ? fullProductForUpdate.indexed : '1'),
-                  on_sale: String(fullProductForUpdate.on_sale !== undefined ? fullProductForUpdate.on_sale : '0'),
-                  online_only: String(fullProductForUpdate.online_only !== undefined ? fullProductForUpdate.online_only : '0'),
-                  is_virtual: String(fullProductForUpdate.is_virtual !== undefined ? fullProductForUpdate.is_virtual : '0'),
-                  advanced_stock_management: String(fullProductForUpdate.advanced_stock_management !== undefined ? fullProductForUpdate.advanced_stock_management : '0'),
-                  condition: fullProductForUpdate.condition || 'new',
-                  associations: categories.length > 0 ? {
-                    categories: {
-                      category: categories
-                    }
-                  } : undefined
-                };
-                
-                // Build complete XML with all fields preserved, only price updated
-                const productXml = buildProductXml(updatedProductData);
-                await prestashopApiRequest(`products/${prestashopProductId}`, 'PUT', productXml, appUserId);
-                
-                priceSyncedCount++;
-                
-                // Record product change (update existing entry if stock was also changed, otherwise add new)
-                const existingChangeIndex = productChanges.findIndex(
-                  change => change.prestashopProductId === prestashopProductId && 
-                           change.allegroOfferId === offerId
-                );
-                
-                const changeInfo = {
-                  productName: productName || 'Unknown Product',
-                  prestashopProductId: prestashopProductId,
-                  allegroOfferId: offerId,
-                  priceBefore: prestashopPrice,
-                  priceAfter: targetPrestashopPrice,
-                  stockBefore: prestashopStockNum,
-                  stockAfter: allegroStockNum
-                };
-                
-                if (existingChangeIndex >= 0) {
-                  // Update existing entry with price change
-                  productChanges[existingChangeIndex].priceBefore = prestashopPrice;
-                  productChanges[existingChangeIndex].priceAfter = targetPrestashopPrice;
-                } else {
-                  // Add new entry for price change only
-                  productChanges.push(changeInfo);
-                }
-                
-                await addSyncLog({
-                  status: 'success',
-                  message: `Price synced: ${prestashopPrice.toFixed(2)} PLN → ${targetPrestashopPrice.toFixed(2)} PLN (Allegro: ${allegroPrice.toFixed(2)} PLN, x_rate: ${xRate})`,
-                  productName: productName,
-                  categoryName: categoryName,
-                  offerId: offerId,
-                  prestashopProductId: prestashopProductId,
-                  stockChange: {
-                    from: prestashopStockNum,
-                    to: allegroStockNum
-                  },
-                  priceChange: {
-                    from: prestashopPrice,
-                    to: targetPrestashopPrice
-                  },
-                  allegroPrice: allegroPrice,
-                  prestashopPrice: targetPrestashopPrice
-                }, appUserId);
-              } catch (priceError) {
-                console.error(`Error updating PrestaShop price for product ${prestashopProductId}:`, priceError.message);
-                priceErrorCount++;
-                await addSyncLog({
-                  status: 'error',
-                  message: `Failed to sync price: ${priceError.message}`,
-                  productName: productName,
-                  categoryName: categoryName,
-                  offerId: offerId,
-                  prestashopProductId: prestashopProductId,
-                  stockChange: {
-                    from: prestashopStockNum,
-                    to: allegroStockNum
-                  },
-                  priceChange: {
-                    from: prestashopPrice,
-                    to: allegroPrice
-                  },
-                  allegroPrice: allegroPrice,
-                  prestashopPrice: prestashopPrice
-                }, appUserId);
-              }
-            } else {
-              // Prices are the same (within tolerance) - no update needed
-              priceUnchangedCount++;
-              // Note: We don't log every unchanged price to avoid log spam
-              // The price info is already included in stock sync logs above
-            }
-          } else {
-            // One or both prices are missing - skip price sync
-            // Log the reason why price sync was skipped for better visibility
-            let priceSkipReason = '';
-            if (allegroPrice === null && prestashopPrice === null) {
-              priceSkipReason = 'Price data not available in Allegro API response and PrestaShop';
-            } else if (allegroPrice === null) {
-              priceSkipReason = 'Price data not available in Allegro API response (Allegro offer may not have price set)';
-            } else if (prestashopPrice === null) {
-              priceSkipReason = 'Price data not available in PrestaShop';
-            }
-            
-            if (priceSkipReason) {
-              console.log(`Skipping price sync for product ${prestashopProductId} (offer ${offerId}): ${priceSkipReason}`);
-              // Log price skip reason for visibility (stock sync status was already logged above)
-              // Include stock info if available for context
-              await addSyncLog({
-                status: 'info',
-                message: `Price sync skipped: ${priceSkipReason}`,
-                productName: productName,
-                categoryName: categoryName,
-                offerId: offerId,
-                prestashopProductId: prestashopProductId,
-                stockChange: (typeof allegroStockNum !== 'undefined' && typeof prestashopStockNum !== 'undefined') ? {
-                  from: prestashopStockNum,
-                  to: allegroStockNum
-                } : null,
-                allegroPrice: allegroPrice,
-                prestashopPrice: prestashopPrice
-              }, appUserId);
-            }
-          }
-        } catch (error) {
-          const prestashopProductId = prestashopProduct.id?.toString();
-          console.error(`Error processing PrestaShop product ${prestashopProductId} (offer ${offerId || 'unknown'}):`, error.message);
-          console.error(`Full error stack:`, error.stack);
-          
-          // Determine if this is a timeout error
-          const isTimeout = error.code === 'ETIMEDOUT' || 
-                           error.message.includes('timeout') || 
-                           error.message.includes('TIMEOUT') ||
-                           (error.response?.status === 408);
-          
-          const errorMessage = isTimeout
-            ? `Request timed out while processing product. This may indicate slow API response or network issues.`
-            : `Error processing product: ${error.message}`;
-          
-          // Ensure status is updated even if "checking" was set earlier
+        
+        const batchStartTime = Date.now();
+        // Process this batch of products
+        const batchStats = await processProductBatch(
+          productBatch,
+          appUserId,
+          xRate,
+          batchSize,
+          batchDelay,
+          consecutive403Errors,
+          MAX_CONSECUTIVE_403
+        );
+        const batchDuration = ((Date.now() - batchStartTime) / 1000).toFixed(2);
+        
+        // Accumulate statistics
+        stockSyncedCount += batchStats.stockSyncedCount;
+        errorCount += batchStats.errorCount;
+        skippedCount += batchStats.skippedCount;
+        unchangedCount += batchStats.unchangedCount;
+        priceSyncedCount += batchStats.priceSyncedCount;
+        priceUnchangedCount += batchStats.priceUnchangedCount;
+        priceErrorCount += batchStats.priceErrorCount;
+        consecutive403Errors = batchStats.consecutive403Errors;
+        productChanges.push(...batchStats.productChanges);
+        
+        const currentTotalChecked = batchStart + productBatch.length;
+        console.log(`[BATCH COMPLETE] User ${appUserId}: Batch ${currentBatchIndex}/${totalBatches} completed in ${batchDuration}s`);
+        console.log(`[BATCH STATS] User ${appUserId}: Stock: ${batchStats.stockSyncedCount} synced, ${batchStats.unchangedCount} unchanged, ${batchStats.skippedCount} skipped, ${batchStats.errorCount} errors`);
+        console.log(`[BATCH STATS] User ${appUserId}: Price: ${batchStats.priceSyncedCount} synced, ${batchStats.priceUnchangedCount} unchanged, ${batchStats.priceErrorCount} errors`);
+        console.log(`[BATCH PROGRESS] User ${appUserId}: Overall progress: ${currentTotalChecked}/${totalProductCount} products (${((currentTotalChecked / totalProductCount) * 100).toFixed(1)}%)`);
+        console.log(`[BATCH TOTALS] User ${appUserId}: Running totals - Stock synced: ${stockSyncedCount}, Price synced: ${priceSyncedCount}, Errors: ${errorCount}, Skipped: ${skippedCount}`);
+        
+        // Update statistics after each batch to show current step results
+        const currentSyncEndTime = new Date().toISOString();
+        await saveSyncStatistics(appUserId, {
+          stockSyncedCount: stockSyncedCount,
+          priceSyncedCount: priceSyncedCount,
+          totalProductsChecked: totalProductCount, // All prestashop count
+          stockUnchangedCount: unchangedCount,
+          stockSkippedCount: skippedCount,
+          xRate: xRate,
+          stockErrorCount: errorCount,
+          priceUnchangedCount: priceUnchangedCount,
+          priceErrorCount: priceErrorCount,
+          syncStartTime: syncStartTime,
+          syncEndTime: currentSyncEndTime,
+          changedInfo: batchStats.productChanges // Current batch's changed products for display
+        });
+        
+        // Log batch completion
+        await addSyncLog({
+          status: 'info',
+          message: `Batch ${currentBatchIndex} completed: ${batchStats.stockSyncedCount} stock synced, ${batchStats.priceSyncedCount} prices synced. Progress: ${currentTotalChecked}/${totalProductCount} products processed.`,
+          productName: null,
+          offerId: null,
+          prestashopProductId: null,
+          stockChange: null,
+          totalProductsChecked: totalProductCount
+        }, appUserId);
+        
+        // Stop if we've hit too many consecutive 403 errors
+        if (consecutive403Errors >= MAX_CONSECUTIVE_403) {
+          console.error(`[SYNC STOPPED] User ${appUserId}: Stopped sync due to ${consecutive403Errors} consecutive 403 authentication errors. User must reconnect Allegro account.`);
           await addSyncLog({
             status: 'error',
-            message: errorMessage,
-            productName: productName || `Product ID ${prestashopProductId}`,
-            categoryName: categoryName,
-            offerId: offerId,
-            prestashopProductId: prestashopProductId,
-            stockChange: null,
-            allegroPrice: allegroPrice || null,
-            prestashopPrice: prestashopPrice || null
+            message: `Stopped sync due to multiple authentication errors. Please reconnect your Allegro account in the Settings tab.`,
+            productName: null,
+            offerId: null,
+            prestashopProductId: null,
+            stockChange: null
           }, appUserId);
-          errorCount++;
+          break;
         }
-        };
-        
-        // Wrap product processing with timeout to prevent infinite hangs
-        const timeoutPromise = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error(`Product processing timeout after ${PRODUCT_PROCESSING_TIMEOUT / 1000} seconds`)), PRODUCT_PROCESSING_TIMEOUT)
-        );
-        
-        // Race between product processing and timeout
-        try {
-          await Promise.race([processProduct(), timeoutPromise]);
-        } catch (timeoutError) {
-          // Handle timeout - ensure we log an error status
-          const prestashopProductId = prestashopProduct?.id?.toString() || 'unknown';
-          const isTimeout = timeoutError.message.includes('timeout') || timeoutError.message.includes('TIMEOUT');
-          
-          if (isTimeout) {
-            console.error(`Product processing timeout for product ${prestashopProductId}:`, timeoutError.message);
-            await addSyncLog({
-              status: 'error',
-              message: `Product processing timed out after ${PRODUCT_PROCESSING_TIMEOUT / 1000} seconds. The API may be slow or unresponsive.`,
-              productName: null,
-              categoryName: null,
-              offerId: null,
-              prestashopProductId: prestashopProductId,
-              stockChange: null,
-              allegroPrice: null,
-              prestashopPrice: null
-            }, appUserId);
-            errorCount++;
-          } else {
-            // Re-throw non-timeout errors (they should be handled by processProduct's catch block)
-            throw timeoutError;
-          }
-        }
-      }));
-      
-      // Add delay between batches to avoid overwhelming APIs and rate limiting
-      if (i + batchSize < allPrestashopProducts.length && batchDelay > 0) {
-        await new Promise(resolve => setTimeout(resolve, batchDelay));
       }
+    } else {
+      // Process normally (product count <= 200) - use the same batch processing function
+      console.log(`[BATCH START] User ${appUserId}: Processing single batch with ${totalProductCount} products...`);
+      const singleBatchStartTime = Date.now();
+      const batchStats = await processProductBatch(
+        allPrestashopProducts,
+        appUserId,
+        xRate,
+        batchSize,
+        batchDelay,
+        consecutive403Errors,
+        MAX_CONSECUTIVE_403
+      );
+      const singleBatchDuration = ((Date.now() - singleBatchStartTime) / 1000).toFixed(2);
+      
+      // Accumulate statistics
+      stockSyncedCount = batchStats.stockSyncedCount;
+      errorCount = batchStats.errorCount;
+      skippedCount = batchStats.skippedCount;
+      unchangedCount = batchStats.unchangedCount;
+      priceSyncedCount = batchStats.priceSyncedCount;
+      priceUnchangedCount = batchStats.priceUnchangedCount;
+      priceErrorCount = batchStats.priceErrorCount;
+      consecutive403Errors = batchStats.consecutive403Errors;
+      productChanges.push(...batchStats.productChanges);
+      
+      console.log(`[BATCH COMPLETE] User ${appUserId}: Single batch completed in ${singleBatchDuration}s`);
+      console.log(`[BATCH STATS] User ${appUserId}: Stock: ${stockSyncedCount} synced, ${unchangedCount} unchanged, ${skippedCount} skipped, ${errorCount} errors`);
+      console.log(`[BATCH STATS] User ${appUserId}: Price: ${priceSyncedCount} synced, ${priceUnchangedCount} unchanged, ${priceErrorCount} errors`);
     }
 
     // Calculate total products checked (synced + unchanged + skipped + errors)
@@ -8621,7 +8885,7 @@ async function syncStockFromAllegroToPrestashop(appUserId = null, xRate = null) 
       prestashopProductId: null,
       stockChange: null,
       totalProductsChecked: totalProductsChecked
-    });
+    }, appUserId);
 
     // Update user's last sync time (both in-memory and database)
     const settings = await loadSyncSettings(appUserId);
@@ -8652,7 +8916,7 @@ async function syncStockFromAllegroToPrestashop(appUserId = null, xRate = null) 
     await saveSyncStatistics(appUserId, {
       stockSyncedCount: stockSyncedCount,
       priceSyncedCount: priceSyncedCount,
-      totalProductsChecked: totalProductsChecked,
+      totalProductsChecked: totalProductCount, // All prestashop count
       stockUnchangedCount: unchangedCount,
       stockSkippedCount: skippedCount,
       xRate: xRate,
@@ -8661,13 +8925,19 @@ async function syncStockFromAllegroToPrestashop(appUserId = null, xRate = null) 
       priceErrorCount: priceErrorCount,
       syncStartTime: syncStartTime,
       syncEndTime: syncEndTime,
-      changedInfo: productChanges
+      changedInfo: productChanges // All accumulated changed products
     });
     
     // Logs are in-memory only - no file saving needed
-    console.log(`Stock & Price sync completed for user ${appUserId}: Checked ${totalProductsChecked} PrestaShop products. Stock: ${stockSyncedCount} synced, ${unchangedCount} unchanged, ${skippedCount} skipped, ${errorCount} errors. Price: ${priceSyncedCount} synced, ${priceUnchangedCount} unchanged, ${priceErrorCount} errors`);
+    const syncDuration = ((new Date(syncEndTime) - new Date(syncStartTime)) / 1000).toFixed(2);
+    console.log(`[SYNC COMPLETE] User ${appUserId}: Stock & Price sync completed in ${syncDuration}s`);
+    console.log(`[SYNC SUMMARY] User ${appUserId}: Checked ${totalProductsChecked} PrestaShop products`);
+    console.log(`[SYNC SUMMARY] User ${appUserId}: Stock - Synced: ${stockSyncedCount}, Unchanged: ${unchangedCount}, Skipped: ${skippedCount}, Errors: ${errorCount}`);
+    console.log(`[SYNC SUMMARY] User ${appUserId}: Price - Synced: ${priceSyncedCount}, Unchanged: ${priceUnchangedCount}, Errors: ${priceErrorCount}`);
+    console.log(`[SYNC SUMMARY] User ${appUserId}: Product changes tracked: ${productChanges.length}`);
   } catch (error) {
-    console.error(`Stock sync error for user ${appUserId}:`, error.message);
+    console.error(`[SYNC ERROR] User ${appUserId}: Stock sync failed:`, error.message);
+    console.error(`[SYNC ERROR] User ${appUserId}: Error stack:`, error.stack);
     await addSyncLog({
       status: 'error',
       message: `Stock sync failed: ${error.message}`,
@@ -8943,11 +9213,22 @@ app.get('/api/sync/statistics', authMiddleware, async (req, res) => {
       const checkInterval = 1000; // Check every second
       
       const checkSync = setInterval(async () => {
+        // Check if response was already sent (by timeout or previous interval)
+        if (res.headersSent) {
+          clearInterval(checkSync);
+          return;
+        }
+        
         const currentState = userSyncStates.get(appUserId) || { running: false };
         
         // If sync completed or timeout reached
         if (!currentState.running || (Date.now() - startTime) >= timeout) {
           clearInterval(checkSync);
+          
+          // Double-check headers weren't sent by timeout
+          if (res.headersSent) {
+            return;
+          }
           
           try {
             // Get updated statistics (only one result per user)
@@ -8990,20 +9271,26 @@ app.get('/api/sync/statistics', authMiddleware, async (req, res) => {
             
             const updatedState = userSyncStates.get(appUserId) || { running: false, lastSyncTime: null, nextSyncTime: null };
             
-            res.json({
-              success: true,
-              statistics: updatedStats,
-              running: updatedState.running,
-              lastSyncTime: updatedState.lastSyncTime,
-              nextSyncTime: updatedState.nextSyncTime,
-              hasNewSync: lastSyncEndTime && updatedStats.length > 0 && updatedStats[0].syncEndTime !== lastSyncEndTime
-            });
+            // Final check before sending response
+            if (!res.headersSent) {
+              res.json({
+                success: true,
+                statistics: updatedStats,
+                running: updatedState.running,
+                lastSyncTime: updatedState.lastSyncTime,
+                nextSyncTime: updatedState.nextSyncTime,
+                hasNewSync: lastSyncEndTime && updatedStats.length > 0 && updatedStats[0].syncEndTime !== lastSyncEndTime
+              });
+            }
           } catch (error) {
             clearInterval(checkSync);
-            res.status(500).json({
-              success: false,
-              error: error.message
-            });
+            // Only send error if headers not already sent
+            if (!res.headersSent) {
+              res.status(500).json({
+                success: false,
+                error: error.message
+              });
+            }
           }
         }
       }, checkInterval);
